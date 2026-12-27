@@ -83,14 +83,14 @@ AIXTHREAD_STK=8388608 GGML_AIX_SMT_SLOTS=2 \
   build/bin/sd-cli -t 10 \
   --diffusion-model flux-2-klein-4b-Q8_0.gguf --llm Qwen3-4B-Q8_0.gguf \
   --vae full_encoder_small_decoder.safetensors \
-  --steps 4 --cfg-scale 1 --sampling-method euler --diffusion-fa -W 512 -H 512 -s 42 \
+  --steps 4 --cfg-scale 1 --sampling-method euler --attn-type off,diffusion=flash -W 512 -H 512 -s 42 \
   -p "a photo of a red fox sitting in a snowy forest, morning light" -o fox.png
 ```
 
 - `LDR_CNTRL` selects 64 KB pages for this process.
 - `AIXTHREAD_STK` sets a thread stack of 8 MB, because the default on AIX is small.
-- `GGML_AIX_SMT_SLOTS=2` binds each thread to the third logical CPU of an SMT8 core, one thread per core. Set `-t` to the number of cores or less. With more threads than that, nothing is bound.
-- `--diffusion-fa` still works in this version, with a warning that it is deprecated.
+- `GGML_AIX_SMT_SLOTS=2` binds each thread to the third logical CPU of an SMT8 core, one thread per core. Set `-t` to the number of cores or less. With more threads than that, nothing is bound. `GGML_AIX_SMT_SLOTS=2,3` allows two threads per core, which was faster on a machine with 48 cores.
+- `--attn-type off,diffusion=flash` uses flash attention for the diffusion model.
 - `GGML_CPU_TILED_MM=0` turns off the tiled kernels, to compare results.
 
 Check the free memory before you load a large model. `ulimit -d` limits what the process can take.
@@ -129,8 +129,10 @@ The numbers are those of the llama.cpp repository. 0012 is missing because it on
 
 On AIX 7.3 TL4, with Clang 22.1.8:
 
-- the build steps in this README, on one POWER11 machine. The program from that build was only started with `--version`.
-- text to image with FLUX.2 klein 4B and the files above, at 512x512, on two POWER11 machines. This used a program from an earlier build of the same source.
+- the build steps in this README, on one POWER11 machine
+- text to image with FLUX.2 klein 4B and the files above, at 512x512, with the program from that build
+- images at 1024x1024 on that machine
+- images at 512x512 on a second POWER11 machine, with a program from an earlier build of the same source
 
 Before that, the code was compiled with GCC for big-endian Linux and run under emulation, where Stable Diffusion 1.5 also gave an image close to that of the x86 build.
 
@@ -142,7 +144,7 @@ The [llama.cpp repository](https://github.com/okajimamas/patches-for-llama-cpp-o
 - Writing model files (the `convert` mode) was not adapted to big endian. Do not use it.
 - Files whose byte order is changed cannot be used through a memory mapping. The tensors are read into memory.
 - WebP, WebM and OpenSSL are turned off in the build.
-- Not tested: `sd-server`, video, image editing, LoRA, `.ckpt` files, other models and sizes, other POWER processors.
+- Not tested: `sd-server`, video, image editing, LoRA, `.ckpt` files, other models, other sizes, other POWER processors.
 - Some patches also change code that other CPUs use.
 
 ## License
