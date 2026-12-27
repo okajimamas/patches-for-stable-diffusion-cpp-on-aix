@@ -1,0 +1,434 @@
+diff --git a/src/ggml-cpu/tiled/tiled-kernel.cpp b/src/ggml-cpu/tiled/tiled-kernel.cpp
+index 283e0b6..bbd327a 100644
+--- a/src/ggml-cpu/tiled/tiled-kernel.cpp
++++ b/src/ggml-cpu/tiled/tiled-kernel.cpp
+@@ -1,5 +1,6 @@
+ // mulmat microtile kernels
+ 
++#include <type_traits>
+ #include "tiled-kernel.h"
+ 
+ #include "ggml.h"
+@@ -8,11 +9,6 @@
+ 
+ #if defined(__AVX512VNNI__) || defined(__AVX2__) || defined(__AVX__)
+ #include <immintrin.h>
+-#elif defined(TILED_MMA)
+-#include <altivec.h>
+-#undef bool
+-#undef vector
+-#undef pixel
+ #endif
+ 
+ 
+@@ -505,18 +501,6 @@ static void tiled_run_microtile_avx(const tiled_tile_src0 & src0, const tiled_ti
+ // POWER10+ MMA, big endian. tiled_repack_src0/src1 transpose every 4 rows x 16 bytes in place, so the
+ // vector at (row 4*b + g, byte 16*t) holds elements 16*t + 4*g .. +3 of rows 4*b .. 4*b+3. That is the
+ // operand layout of xvi8ger4 (signed x unsigned), whose 4x4 accumulator takes 64 products per instruction.
+-typedef __vector unsigned char tiled_vu8;
+-typedef __vector signed int    tiled_vi32;
+-typedef __vector signed short  tiled_vi16;
+-typedef __vector float         tiled_vf32;
+-
+-static inline void tiled_transpose4(tiled_vi32 & a, tiled_vi32 & b, tiled_vi32 & c, tiled_vi32 & d) {
+-    const tiled_vi32 ac0 = vec_mergeh(a, c), ac1 = vec_mergel(a, c);
+-    const tiled_vi32 bd0 = vec_mergeh(b, d), bd1 = vec_mergel(b, d);
+-    a = vec_mergeh(ac0, bd0); b = vec_mergel(ac0, bd0);
+-    c = vec_mergeh(ac1, bd1); d = vec_mergel(ac1, bd1);
+-}
+-
+ // transpose 4x4 words in place over n_rows rows (rounded up to 4) of row_words words
+ static void tiled_transpose_rows4(int32_t * base, int n_rows, int row_words) {
+     for (int r = 0; r < n_rows; r += 4) {
+@@ -529,6 +513,69 @@ static void tiled_transpose_rows4(int32_t * base, int n_rows, int row_words) {
+     }
+ }
+ 
++// One subblock of 4 * NA activation rows x 16 weight rows. No branches between the updates: the compiler
++// otherwise moves the accumulators out and back (xxmfacc/xxmtacc). 32-byte loads give two updates each.
++template <int SUBBLK, int NA>
++static inline __attribute__((always_inline)) void tiled_mma_subblock(tiled_vi32 (*o)[4], const uint8_t * a, const uint8_t * w, long stride) {
++    __vector_quad q0, q1, q2, q3, q4, q5, q6, q7;
++    __builtin_mma_xxsetaccz(&q0); __builtin_mma_xxsetaccz(&q1); __builtin_mma_xxsetaccz(&q2); __builtin_mma_xxsetaccz(&q3);
++    if constexpr (NA == 2) {
++        __builtin_mma_xxsetaccz(&q4); __builtin_mma_xxsetaccz(&q5); __builtin_mma_xxsetaccz(&q6); __builtin_mma_xxsetaccz(&q7);
++    }
++#define TILED_LOAD2(v, p) tiled_vu8 v[2]; { __vector_pair t = __builtin_vsx_lxvp(0L, (const __vector_pair *) (p)); __builtin_vsx_disassemble_pair(v, &t); }
++#pragma GCC unroll 4
++    for (int k = 0; k < 4; k++) {
++        const uint8_t * ak = a + k * stride;
++        const uint8_t * wk = w + k * stride;
++        if constexpr (SUBBLK == 32) {
++            TILED_LOAD2(x0, ak)
++            TILED_LOAD2(y0, wk) TILED_LOAD2(y1, wk + 4 * stride) TILED_LOAD2(y2, wk + 8 * stride) TILED_LOAD2(y3, wk + 12 * stride)
++            if constexpr (NA == 2) {
++                TILED_LOAD2(x1, ak + 4 * stride)
++#pragma GCC unroll 2
++                for (int e = 0; e < 2; e++) {
++                    __builtin_mma_xvi8ger4pp(&q0, x0[e], y0[e]); __builtin_mma_xvi8ger4pp(&q1, x0[e], y1[e]);
++                    __builtin_mma_xvi8ger4pp(&q2, x0[e], y2[e]); __builtin_mma_xvi8ger4pp(&q3, x0[e], y3[e]);
++                    __builtin_mma_xvi8ger4pp(&q4, x1[e], y0[e]); __builtin_mma_xvi8ger4pp(&q5, x1[e], y1[e]);
++                    __builtin_mma_xvi8ger4pp(&q6, x1[e], y2[e]); __builtin_mma_xvi8ger4pp(&q7, x1[e], y3[e]);
++                }
++            } else {
++#pragma GCC unroll 2
++                for (int e = 0; e < 2; e++) {
++                    __builtin_mma_xvi8ger4pp(&q0, x0[e], y0[e]); __builtin_mma_xvi8ger4pp(&q1, x0[e], y1[e]);
++                    __builtin_mma_xvi8ger4pp(&q2, x0[e], y2[e]); __builtin_mma_xvi8ger4pp(&q3, x0[e], y3[e]);
++                }
++            }
++        } else {
++            tiled_vu8 x0 = vec_xl(0L, ak);
++            tiled_vu8 y0 = vec_xl(0L, wk), y1 = vec_xl(4 * stride, wk), y2 = vec_xl(8 * stride, wk), y3 = vec_xl(12 * stride, wk);
++            __builtin_mma_xvi8ger4pp(&q0, x0, y0); __builtin_mma_xvi8ger4pp(&q1, x0, y1);
++            __builtin_mma_xvi8ger4pp(&q2, x0, y2); __builtin_mma_xvi8ger4pp(&q3, x0, y3);
++            if constexpr (NA == 2) {
++                tiled_vu8 x1 = vec_xl(4 * stride, ak);
++                __builtin_mma_xvi8ger4pp(&q4, x1, y0); __builtin_mma_xvi8ger4pp(&q5, x1, y1);
++                __builtin_mma_xvi8ger4pp(&q6, x1, y2); __builtin_mma_xvi8ger4pp(&q7, x1, y3);
++            }
++        }
++    }
++#undef TILED_LOAD2
++    __builtin_mma_disassemble_acc(o[0], &q0); __builtin_mma_disassemble_acc(o[1], &q1);
++    __builtin_mma_disassemble_acc(o[2], &q2); __builtin_mma_disassemble_acc(o[3], &q3);
++    if constexpr (NA == 2) {
++        __builtin_mma_disassemble_acc(o[4], &q4); __builtin_mma_disassemble_acc(o[5], &q5);
++        __builtin_mma_disassemble_acc(o[6], &q6); __builtin_mma_disassemble_acc(o[7], &q7);
++    }
++}
++
++// calls f(NA, ab) for each pair of groups of 4 activation rows that holds rows, NA = 1 for a single last group
++template <typename F>
++static inline void tiled_mma_groups(const tiled_tile_src1 & src1, int j0, F && f) {
++    const int n = (src1.n_rows - j0 + 3) / 4;
++    int ab = 0;
++    for (; ab < 4 && ab + 1 < n; ab += 2) { f(std::integral_constant<int, 2>{}, ab); }
++    if (ab < 4 && ab < n) { f(std::integral_constant<int, 1>{}, ab); }
++}
++
+ template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
+ static void tiled_run_microtile_mma(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                     int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
+@@ -569,89 +616,25 @@ static void tiled_run_microtile_mma(const tiled_tile_src0 & src0, const tiled_ti
+         }
+     }
+ 
+-    // Two subblocks are scaled per step: their sums fit int16 (after subtracting CENTER * bsum), so the low
+-    // halves are packed into (s, s + 1) pairs and one vmsumshm applies both scales.
+-    // |sum| <= 32 * 8 * 127 for the 4-bit codes centered at 8, 16 * 7 * 127 for the uncentered 2/3-bit codes
+-    constexpr int CENTER = (SUBBLK == 32) ? 8 : 0;
+-    tiled_vi16 sp[4][NB / 2];
+-    tiled_vi16 cb[TILED_MICRO][NB / 2];
+-    {
+-        const __vector unsigned int s16 = vec_splats(16u);
+-        const tiled_vi32 lo = vec_splats(0xffff);
+-        for (int b = 0; b < 4; b++) {
+-            for (int s = 0; s < NB; s += 2) {
+-                const int32_t * p = sc + (b * 4 + (s & 3)) * nb_stride + (s & ~3);
+-                sp[b][s / 2] = (tiled_vi16) vec_or(vec_sl(vec_xl(0L, p), s16), vec_and(vec_xl(0L, p + nb_stride), lo));
+-                if constexpr (CENTER != 0) {
+-                    const tiled_vi32 c = (tiled_vi32) vec_sl(bx[b][s / 2], vec_splats((unsigned short) 3));
+-                    cb[b * 4 + 0][s / 2] = (tiled_vi16) vec_splat(c, 0);
+-                    cb[b * 4 + 1][s / 2] = (tiled_vi16) vec_splat(c, 1);
+-                    cb[b * 4 + 2][s / 2] = (tiled_vi16) vec_splat(c, 2);
+-                    cb[b * 4 + 3][s / 2] = (tiled_vi16) vec_splat(c, 3);
+-                }
+-            }
+-        }
+-    }
+-    const tiled_vu8 low16 = { 2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31 };
+-
+     // two groups of 4 activations against all four groups of 4 weight rows: 8 accumulators
+-    for (int ab = 0; ab < 4; ab += 2) {
+-        tiled_vi32 sum[8][4];
++    tiled_mma_groups(src1, j0, [&](auto na, int ab) {
++        constexpr int NA = decltype(na)::value;
++        tiled_vi32 sum[4 * NA][4];
+         memset(sum, 0, sizeof(sum));
+-        for (int s = 0; s < NB; s += 2) {
+-            tiled_vi32 o[2][8][4];
+-#pragma GCC unroll 2
+-            for (int h = 0; h < 2; h++) {
+-                __vector_quad q0, q1, q2, q3, q4, q5, q6, q7;
+-#pragma GCC unroll 8
+-                for (int k = 0; k < SUBBLK / 4; k++) {
+-                    const long off = (k & 3) * qk_stride + (s + h) * SUBBLK + (k >> 2) * 16;
+-                    const uint8_t * w = w0 + off;
+-                    const uint8_t * a = a0 + ab * 4 * qk_stride + off;
+-                    tiled_vu8 x0 = vec_xl(0L, a), x1 = vec_xl(4 * qk_stride, a);
+-                    tiled_vu8 y0 = vec_xl(0L, w), y1 = vec_xl(4 * qk_stride, w), y2 = vec_xl(8 * qk_stride, w), y3 = vec_xl(12 * qk_stride, w);
+-                    if (k == 0) { // the first update also clears the accumulators
+-                        __builtin_mma_xvi8ger4(&q0, x0, y0); __builtin_mma_xvi8ger4(&q1, x0, y1);
+-                        __builtin_mma_xvi8ger4(&q2, x0, y2); __builtin_mma_xvi8ger4(&q3, x0, y3);
+-                        __builtin_mma_xvi8ger4(&q4, x1, y0); __builtin_mma_xvi8ger4(&q5, x1, y1);
+-                        __builtin_mma_xvi8ger4(&q6, x1, y2); __builtin_mma_xvi8ger4(&q7, x1, y3);
+-                    } else {
+-                        __builtin_mma_xvi8ger4pp(&q0, x0, y0); __builtin_mma_xvi8ger4pp(&q1, x0, y1);
+-                        __builtin_mma_xvi8ger4pp(&q2, x0, y2); __builtin_mma_xvi8ger4pp(&q3, x0, y3);
+-                        __builtin_mma_xvi8ger4pp(&q4, x1, y0); __builtin_mma_xvi8ger4pp(&q5, x1, y1);
+-                        __builtin_mma_xvi8ger4pp(&q6, x1, y2); __builtin_mma_xvi8ger4pp(&q7, x1, y3);
+-                    }
+-                }
+-                __builtin_mma_disassemble_acc(o[h][0], &q0); __builtin_mma_disassemble_acc(o[h][1], &q1);
+-                __builtin_mma_disassemble_acc(o[h][2], &q2); __builtin_mma_disassemble_acc(o[h][3], &q3);
+-                __builtin_mma_disassemble_acc(o[h][4], &q4); __builtin_mma_disassemble_acc(o[h][5], &q5);
+-                __builtin_mma_disassemble_acc(o[h][6], &q6); __builtin_mma_disassemble_acc(o[h][7], &q7);
+-            }
++        for (int s = 0; s < NB; s++) {
++            tiled_vi32 o[4 * NA][4];
++            tiled_mma_subblock<SUBBLK, NA>(o, a0 + ab * 4 * qk_stride + s * SUBBLK, w0 + s * SUBBLK, qk_stride);
+ #pragma GCC unroll 8
+-            for (int g = 0; g < 8; g++) {
+-                const tiled_vi16 m = sp[g & 3][s / 2];
++            for (int g = 0; g < 4 * NA; g++) {
++                const tiled_vi32 m = vec_xl(0L, sc + ((g & 3) * 4 + (s & 3)) * nb_stride + (s & ~3));
+ #pragma GCC unroll 4
+-                for (int r = 0; r < 4; r++) {
+-                    tiled_vi16 p = (tiled_vi16) vec_perm(o[0][g][r], o[1][g][r], low16);
+-                    if constexpr (CENTER != 0) { p = vec_sub(p, cb[(ab + g / 4) * 4 + r][s / 2]); }
+-                    sum[g][r] = vec_msum(p, m, sum[g][r]);
+-                }
++                for (int r = 0; r < 4; r++) { sum[g][r] = vec_add(sum[g][r], vec_mul(o[g][r], m)); }
+             }
+         }
+-        for (int g = 0; g < 8; g++) {
++        for (int g = 0; g < 4 * NA; g++) {
+             const int wb = g & 3, act = ab + g / 4;
+             tiled_vi32 * t = sum[g];
+             tiled_vi32 x[4];
+-            if constexpr (CENTER != 0) {
+-                __vector_quad q;
+-                __builtin_mma_xxsetaccz(&q);
+-#pragma GCC unroll 8
+-                for (int s = 0; s < NB / 2; s++) {
+-                    __builtin_mma_xvi16ger2pp(&q, (tiled_vu8) bx[act][s], (tiled_vu8) sp[wb][s]);
+-                }
+-                __builtin_mma_disassemble_acc(x, &q);
+-                for (int r = 0; r < 4; r++) { t[r] = vec_add(t[r], vec_sl(x[r], vec_splats(3u))); }
+-            }
+             if constexpr (HAS_AUX) {
+                 __vector_quad q;
+                 __builtin_mma_xxsetaccz(&q);
+@@ -679,7 +662,7 @@ static void tiled_run_microtile_mma(const tiled_tile_src0 & src0, const tiled_ti
+                 vec_xst(vec_madd(f, da, vec_xl(0L, p)), 0L, p);
+             }
+         }
+-    }
++    });
+ }
+ 
+ // codes wider than 4 bits: the scales are folded into int16 weights by tiled_repack_src0, so all 256 elements
+@@ -717,10 +700,11 @@ static void tiled_run_microtile_mma16(const tiled_tile_src0 & src0, const tiled_
+         }
+     }
+ 
+-    for (int ab = 0; ab < 4; ab += 2) {
++    tiled_mma_groups(src1, j0, [&](auto na, int ab) {
++        constexpr int NA = decltype(na)::value;
+         __vector_quad q0, q1, q2, q3, q4, q5, q6, q7;
+         __builtin_mma_xxsetaccz(&q0); __builtin_mma_xxsetaccz(&q1); __builtin_mma_xxsetaccz(&q2); __builtin_mma_xxsetaccz(&q3);
+-        __builtin_mma_xxsetaccz(&q4); __builtin_mma_xxsetaccz(&q5); __builtin_mma_xxsetaccz(&q6); __builtin_mma_xxsetaccz(&q7);
++        if constexpr (NA == 2) { __builtin_mma_xxsetaccz(&q4); __builtin_mma_xxsetaccz(&q5); __builtin_mma_xxsetaccz(&q6); __builtin_mma_xxsetaccz(&q7); }
+         for (int t = 0; t < TILED_TILE_K; t += 8) {
+ #pragma GCC unroll 4
+             for (int k = 0; k < 4; k++) {
+@@ -730,16 +714,16 @@ static void tiled_run_microtile_mma16(const tiled_tile_src0 & src0, const tiled_
+                 tiled_vu8 y0 = vec_xl(0L, w), y1 = vec_xl(stride, w), y2 = vec_xl(2 * stride, w), y3 = vec_xl(3 * stride, w);
+                 __builtin_mma_xvi16ger2pp(&q0, x0, y0); __builtin_mma_xvi16ger2pp(&q1, x0, y1);
+                 __builtin_mma_xvi16ger2pp(&q2, x0, y2); __builtin_mma_xvi16ger2pp(&q3, x0, y3);
+-                __builtin_mma_xvi16ger2pp(&q4, x1, y0); __builtin_mma_xvi16ger2pp(&q5, x1, y1);
+-                __builtin_mma_xvi16ger2pp(&q6, x1, y2); __builtin_mma_xvi16ger2pp(&q7, x1, y3);
++                if constexpr (NA == 2) { __builtin_mma_xvi16ger2pp(&q4, x1, y0); __builtin_mma_xvi16ger2pp(&q5, x1, y1); }
++                if constexpr (NA == 2) { __builtin_mma_xvi16ger2pp(&q6, x1, y2); __builtin_mma_xvi16ger2pp(&q7, x1, y3); }
+             }
+         }
+-        tiled_vi32 sum[8][4];
++        tiled_vi32 sum[4 * NA][4];
+         __builtin_mma_disassemble_acc(sum[0], &q0); __builtin_mma_disassemble_acc(sum[1], &q1);
+         __builtin_mma_disassemble_acc(sum[2], &q2); __builtin_mma_disassemble_acc(sum[3], &q3);
+-        __builtin_mma_disassemble_acc(sum[4], &q4); __builtin_mma_disassemble_acc(sum[5], &q5);
+-        __builtin_mma_disassemble_acc(sum[6], &q6); __builtin_mma_disassemble_acc(sum[7], &q7);
+-        for (int g = 0; g < 8; g++) {
++        if constexpr (NA == 2) { __builtin_mma_disassemble_acc(sum[4], &q4); __builtin_mma_disassemble_acc(sum[5], &q5); }
++        if constexpr (NA == 2) { __builtin_mma_disassemble_acc(sum[6], &q6); __builtin_mma_disassemble_acc(sum[7], &q7); }
++        for (int g = 0; g < 4 * NA; g++) {
+             const int wb = g & 3, act = ab + g / 4;
+             tiled_vi32 * t = sum[g];
+             tiled_vi32 x[4];
+@@ -765,7 +749,7 @@ static void tiled_run_microtile_mma16(const tiled_tile_src0 & src0, const tiled_
+                 vec_xst(vec_madd(f, da, vec_xl(0L, p)), 0L, p);
+             }
+         }
+-    }
++    });
+ }
+ #endif // TILED_MMA
+ 
+@@ -1024,6 +1008,11 @@ void tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS,
+     }
+ #elif defined(TILED_MMA)
+     constexpr int NB = TILED_TILE_K / SUBBLK;
++    if (tile->transposed) { // q4_K, never the int16 kernel
++        GGML_ASSERT(!corr);
++        tile->transposed = false;
++        return;
++    }
+     tiled_transpose_rows4(tile->mins, n_rows, NB * num_k);
+     if (corr) { // int16 kernel
+         const tiled_vi16 bias = vec_splats((short) BIAS);
+diff --git a/src/ggml-cpu/tiled/tiled-kernel.h b/src/ggml-cpu/tiled/tiled-kernel.h
+index ca345d0..9c19ccd 100644
+--- a/src/ggml-cpu/tiled/tiled-kernel.h
++++ b/src/ggml-cpu/tiled/tiled-kernel.h
+@@ -49,6 +49,9 @@ struct tiled_tile_src0 {
+     float    dmin[TILED_TILE_ROWS]; // dmin from each input block (if applicable), widened to F32
+     int32_t   scales[TILED_TILE_ROWS * NB_MAX];  // per-subblock scale, stored as int32_t
+     int32_t   mins[TILED_TILE_ROWS * NB_MAX];    // per-subblock min, used when HAS_MIN
++#if defined(TILED_MMA)
++    bool      transposed; // the unpack already wrote the layout of tiled_repack_src0
++#endif
+ #if defined(TILED_MMA)
+     alignas(64) int16_t q16[TILED_TILE_ROWS * TILED_TILE_K]; // (code - BIAS) * scale, int16 kernel only
+ #endif
+@@ -64,6 +67,7 @@ struct tiled_tile_src1 {
+     float       d[TILED_TILE_ROWS];
+ #if defined(TILED_MMA)
+     alignas(64) int16_t q16[TILED_MICRO * TILED_MMA_K_MAX]; // the current band, widened, int16 kernel only
++    int         n_rows; // rows in use, the kernels skip empty groups of 4
+ #endif
+ };
+ 
+@@ -81,6 +85,20 @@ static_assert(offsetof(tiled_ws, src0) % 64 == 0, "src0 not 64B-aligned in the w
+ static_assert(offsetof(tiled_ws, src1) % 64 == 0, "src1 not 64B-aligned in the workspace");
+ static_assert(offsetof(tiled_ws, acc)  % 64 == 0, "acc not 64B-aligned in the workspace");
+ 
++#if defined(TILED_MMA)
++typedef __vector unsigned char tiled_vu8;
++typedef __vector signed int    tiled_vi32;
++typedef __vector signed short  tiled_vi16;
++typedef __vector float         tiled_vf32;
++
++static inline void tiled_transpose4(tiled_vi32 & a, tiled_vi32 & b, tiled_vi32 & c, tiled_vi32 & d) {
++    const tiled_vi32 ac0 = vec_mergeh(a, c), ac1 = vec_mergel(a, c);
++    const tiled_vi32 bd0 = vec_mergeh(b, d), bd1 = vec_mergel(b, d);
++    a = vec_mergeh(ac0, bd0); b = vec_mergel(ac0, bd0);
++    c = vec_mergeh(ac1, bd1); d = vec_mergel(ac1, bd1);
++}
++#endif
++
+ // unpack primitives for reading quants, defined as inline here to keep arch-specific code in kernel.h/.cpp
+ // If this section gets too hairy later, we can break up into separate includes.
+ #if defined(__AVX2__)
+diff --git a/src/ggml-cpu/tiled/tiled.cpp b/src/ggml-cpu/tiled/tiled.cpp
+index 7ffbd9c..48a434f 100644
+--- a/src/ggml-cpu/tiled/tiled.cpp
++++ b/src/ggml-cpu/tiled/tiled.cpp
+@@ -26,9 +26,77 @@ static inline uint64_t tiled_grid_pair(uint32_t first, uint32_t second) {
+ #endif
+ }
+ 
++#if defined(TILED_MMA)
++// q4_K, four rows at a time: nibbles, scales and mins go straight to the transposed layout of tiled_repack_src0
++static void tiled_unpack_src0_q4_K_mma(const block_q4_K * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
++    constexpr int NB = 8;
++    const long qk_stride = num_k * TILED_TILE_K;
++    const long nb_stride = NB * num_k;
++    const tiled_vu8 m4 = vec_splats((unsigned char) 0x0f), m6 = vec_splats((unsigned char) 0x3f), m2 = vec_splats((unsigned char) 0x30);
++    const tiled_vu8 s2 = vec_splats((unsigned char) 2), s4 = vec_splats((unsigned char) 4), zero = vec_splats((unsigned char) 0);
++    for (int slab = 0; slab < num_k; slab++) {
++        for (int r4 = 0; r4 < n_rows; r4 += 4) {
++            const block_q4_K * x[4];
++            tiled_vi32 sc[2][4], mn[2][4];
++            for (int r = 0; r < 4; r++) {
++                // rows past the end repeat the last one, their results are never stored
++                const int row = r4 + r < n_rows ? r4 + r : n_rows - 1;
++                x[r] = &rows[row * row_stride + slab];
++                const int d_off = slab * TILED_MICRO + r4 + r;
++                tile->d[d_off]    = ggml_fp16_to_fp32(x[r]->data.data.d);
++                tile->dmin[d_off] = ggml_fp16_to_fp32(x[r]->data.data.dmin);
++                // 12 bytes: 0-3 and 4-7 hold 6 low bits of scales 0-3 and mins 0-3, their top 2 bits and the
++                // nibbles of bytes 8-11 make up scales 4-7 and mins 4-7
++                const tiled_vu8 v   = vec_xl_len(const_cast<uint8_t *>(x[r]->scales), 12);
++                const tiled_vu8 lo  = vec_and(v, m6);
++                const tiled_vu8 top = vec_and(vec_sr(v, s2), m2);
++                const tiled_vu8 n8  = vec_sld(v, v, 8);
++                const tiled_vu8 hi  = vec_or(top, (tiled_vu8) vec_mergeh((tiled_vi32) vec_and(n8, m4), (tiled_vi32) vec_sr(n8, s4)));
++                // lo = scales 0-3, mins 0-3; hi = scales 4-7, mins 4-7
++                const tiled_vi16 l16 = (tiled_vi16) vec_mergeh(zero, lo), h16 = (tiled_vi16) vec_mergeh(zero, hi);
++                sc[0][r] = vec_unpackh(l16); mn[0][r] = vec_unpackl(l16);
++                sc[1][r] = vec_unpackh(h16); mn[1][r] = vec_unpackl(h16);
++            }
++            for (int h = 0; h < 2; h++) {
++                tiled_transpose4(sc[h][0], sc[h][1], sc[h][2], sc[h][3]);
++                tiled_transpose4(mn[h][0], mn[h][1], mn[h][2], mn[h][3]);
++                for (int g = 0; g < 4; g++) {
++                    vec_xst(sc[h][g], 0L, tile->scales + (r4 + g) * nb_stride + slab * NB + h * 4);
++                    vec_xst(mn[h][g], 0L, tile->mins   + (r4 + g) * nb_stride + slab * NB + h * 4);
++                }
++            }
++            uint8_t * q = tile->q + r4 * qk_stride + slab * TILED_TILE_K;
++            for (int j = 0; j < 4; j++) {
++                for (int h = 0; h < 2; h++) {
++                    tiled_vi32 l[4], u[4];
++#pragma GCC unroll 4
++                    for (int r = 0; r < 4; r++) {
++                        const tiled_vu8 v = vec_xl((long) (j * 32 + h * 16), x[r]->qs);
++                        l[r] = (tiled_vi32) vec_and(v, m4);
++                        u[r] = (tiled_vi32) vec_sr(v, s4);
++                    }
++                    tiled_transpose4(l[0], l[1], l[2], l[3]);
++                    tiled_transpose4(u[0], u[1], u[2], u[3]);
++#pragma GCC unroll 4
++                    for (int g = 0; g < 4; g++) {
++                        vec_xst((tiled_vu8) l[g], g * qk_stride + j * 64 + h * 16,      q);
++                        vec_xst((tiled_vu8) u[g], g * qk_stride + j * 64 + h * 16 + 32, q);
++                    }
++                }
++            }
++        }
++    }
++    tile->transposed = true;
++}
++#endif
++
+ // unpack routines for various quant types src0
+ static void tiled_unpack_src0(const block_q4_K * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
+     GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
++#if defined(TILED_MMA)
++    tiled_unpack_src0_q4_K_mma(rows, row_stride, n_rows, tile, num_k);
++    return;
++#endif
+     constexpr int NB = 8; // 32-wide subblocks
+     // 12-byte packed scale/min decode, same extraction as the reference kernels
+     static const uint32_t kmask1 = 0x3f3f3f3f;
+@@ -548,6 +616,9 @@ static void tiled_unpack_src0(const block_iq1_m * rows, int64_t row_stride, int
+ // row is one long stream. num_k=1 is the standard single-slab path (byte-identical to before).
+ static void tiled_unpack_src1_q8_K(const block_q8_K * const * rows, int n_rows, tiled_tile_src1 * tile,
+                                    int kblk, int num_k) {
++#if defined(TILED_MMA)
++    tile->n_rows = n_rows;
++#endif
+     GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
+     const int n_padded = (n_rows + TILED_MICRO - 1) & ~(TILED_MICRO - 1);
+     const int bs_stride = (num_k == 1) ? TILED_TILE_ROWS : TILED_MICRO;
+@@ -873,6 +944,9 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
+ 
+     // this thread's workspace
+     tiled_ws * ws = (tiled_ws *) (scratch + (size_t) ith * ggml_tiled_ws_size());
++#if defined(TILED_MMA)
++    ws->src0.transposed = false;
++#endif
+ 
+     // groups of TILED_MMID_GROUP rows; rounded up, the window tail is clamped in the gemm
+     const int64_t ngroups = (ne01 + TILED_MMID_GROUP - 1) / TILED_MMID_GROUP;
+@@ -1134,6 +1208,9 @@ static void ggml_compute_forward_mul_mat_tiled_driver(
+     }
+     ws_base = (char *) (((uintptr_t) ws_base + 63) & ~(uintptr_t) 63);
+     tiled_ws * ws = (tiled_ws *) (ws_base + (size_t) ith * ggml_tiled_ws_size());
++#if defined(TILED_MMA)
++    ws->src0.transposed = false;
++#endif
+ 
+     // TODO:  if we KNOW we're on a machine where all cores are equal, we could skip the coordination/work-stealing and just assign chunks deterministically
+     while (current_chunk < nchunk0 * nchunk1) {

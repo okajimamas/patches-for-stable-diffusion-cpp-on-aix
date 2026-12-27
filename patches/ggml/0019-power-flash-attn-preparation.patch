@@ -1,0 +1,244 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 03724df..156a86d 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -3878,6 +3878,16 @@ void ggml_cpu_fp32_to_fp16(const float * x, ggml_fp16_t * y, int64_t n) {
+         const uint32x4_t v_yh = __lzs_f32cx4_to_f16(vec_xl(0, x + i + 4));
+         vec_xst(vec_pack(v_yl, v_yh), 0, (uint16_t *)(y + i));
+     }
++
++#elif defined(__POWER9_VECTOR__)
++    for (; i + 7 < n; i += 8) {
++        __vector unsigned int h0;
++        __vector unsigned int h1;
++        __asm__("xvcvsphp %x0,%x1" : "=wa"(h0) : "wa"(vec_xl( 0L, x + i)));
++        __asm__("xvcvsphp %x0,%x1" : "=wa"(h1) : "wa"(vec_xl(16L, x + i)));
++        vec_xst(vec_pack(h0, h1), 0L, (unsigned short *) (y + i));
++    }
++
+ #endif
+     for (; i < n; ++i) {
+         y[i] = GGML_CPU_FP32_TO_FP16(x[i]);
+@@ -3931,6 +3941,17 @@ void ggml_cpu_fp16_to_fp32(const ggml_fp16_t * x, float * y, int64_t n) {
+         __riscv_vse32_v_f32m4(y + i, ay0, vl);
+     }
+ 
++#elif defined(__POWER9_VECTOR__)
++    for (; i + 7 < n; i += 8) {
++        const __vector signed short h = vec_xl(0L, (const signed short *) (x + i));
++        __vector float f0;
++        __vector float f1;
++        __asm__("xvcvhpsp %x0,%x1" : "=wa"(f0) : "wa"(vec_unpackh(h)));
++        __asm__("xvcvhpsp %x0,%x1" : "=wa"(f1) : "wa"(vec_unpackl(h)));
++        vec_xst(f0,  0L, y + i);
++        vec_xst(f1, 16L, y + i);
++    }
++
+ #endif
+ 
+     for (; i < n; ++i) {
+diff --git a/src/ggml-cpu/ops.cpp b/src/ggml-cpu/ops.cpp
+index 08b0ac9..be5c1ba 100644
+--- a/src/ggml-cpu/ops.cpp
++++ b/src/ggml-cpu/ops.cpp
+@@ -9362,26 +9362,48 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+             const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, n_kv_cols - ic);
+ 
+             bool has_neg_inf = false;
++            bool add_mask    = false; // false: every row of the mask is all 0 or all -inf
+ 
+             // skip the tile entirely if all the masks are -inf
+             if (mask) {
+                 bool can_skip = true;
+                 has_neg_inf = (kv_tile < KV_TILE_SZ);
++                add_mask    = false;
+                 for (int tq = 0; tq < tile_rows; tq++) {
+                     const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                     const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
+                     const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
++                    float * m_row = mask32 + tq * KV_TILE_SZ;
++
++                    // most tiles of a causal mask are all 0 or all -inf
++                    uint32_t n_zero = 0;
++                    uint32_t n_inf  = 0;
+                     for (int tk = 0; tk < kv_tile; tk++) {
+-                        float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
++                        n_zero += mp_row[ic + tk] == 0x0000;
++                        n_inf  += mp_row[ic + tk] == 0xFC00;
++                    }
++                    if (n_inf == (uint32_t) kv_tile) {
++                        std::fill(m_row, m_row + kv_tile, -INFINITY);
++                        has_neg_inf = true;
++                    } else if (n_zero == (uint32_t) kv_tile && !bias_row) {
++                        std::fill(m_row, m_row + kv_tile, 0.0f);
++                        can_skip = false;
++                    } else {
++                        ggml_cpu_fp16_to_fp32(mp_row + ic, m_row, kv_tile);
+                         if (bias_row) {
+-                            GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
+-                            m += bias_row[bins[ic + tk]];
++                            for (int tk = 0; tk < kv_tile; tk++) {
++                                GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
++                                m_row[tk] += bias_row[bins[ic + tk]];
++                            }
+                         }
+-                        mask32[tq * KV_TILE_SZ + tk] = slope * m;
+-                        if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
+-                            can_skip = false;
+-                        } else {
+-                            has_neg_inf = true;
++                        add_mask = true;
++                        for (int tk = 0; tk < kv_tile; tk++) {
++                            m_row[tk] *= slope;
++                            if (m_row[tk] != -INFINITY) {
++                                can_skip = false;
++                            } else {
++                                has_neg_inf = true;
++                            }
+                         }
+                     }
+                     // Pad remaining mask entries with -inf
+@@ -9397,7 +9419,45 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+ 
+             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
+             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
+-            for (int tk = 0; tk < kv_tile; tk++) {
++            int tk0 = 0;
++#if defined(__VSX__)
++            // 4 rows at a time through the V buffer, which is filled later
++            if (4*DK <= KV_TILE_SZ*DV) {
++                for (; tk0 + 4 <= kv_tile; tk0 += 4) {
++                    const float * r[4];
++                    for (int i = 0; i < 4; i++) {
++                        const char * k_data = (const char *)k->data + kv_row(ic + tk0 + i)*nbk1 + ik2*nbk2 + ik3*nbk3;
++                        if (k_type == GGML_TYPE_F32) {
++                            r[i] = (const float *) k_data;
++                            continue;
++                        }
++                        r[i] = V32 + i*DK;
++                        if (k_type == GGML_TYPE_F16) {
++                            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) k_data, V32 + i*DK, DK);
++                        } else {
++                            k_to_float(k_data, V32 + i*DK, DK);
++                        }
++                    }
++                    int64_t dk = 0;
++                    for (; dk + 4 <= DK; dk += 4) {
++                        typedef __vector float vf32;
++                        const vf32 r0 = vec_xl(0L, r[0] + dk), r1 = vec_xl(0L, r[1] + dk), r2 = vec_xl(0L, r[2] + dk), r3 = vec_xl(0L, r[3] + dk);
++                        const vf32 h02 = vec_mergeh(r0, r2), l02 = vec_mergel(r0, r2), h13 = vec_mergeh(r1, r3), l13 = vec_mergel(r1, r3);
++                        float * o = K_f32 + dk*KV_TILE_SZ + tk0;
++                        vec_xst(vec_mergeh(h02, h13), 0L, o);
++                        vec_xst(vec_mergel(h02, h13), 0L, o + 1*KV_TILE_SZ);
++                        vec_xst(vec_mergeh(l02, l13), 0L, o + 2*KV_TILE_SZ);
++                        vec_xst(vec_mergel(l02, l13), 0L, o + 3*KV_TILE_SZ);
++                    }
++                    for (; dk < DK; dk++) {
++                        for (int i = 0; i < 4; i++) {
++                            K_f32[dk*KV_TILE_SZ + tk0 + i] = r[i][dk];
++                        }
++                    }
++                }
++            }
++#endif
++            for (int tk = tk0; tk < kv_tile; tk++) {
+                 const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                 if (k_type == GGML_TYPE_F16) {
+                     const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
+@@ -9440,7 +9500,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+                     for (int i = 0; i < n_kq; i++) {
+                         KQ[i] = (mask32[i] == -INFINITY) ? -INFINITY : KQ[i] + mask32[i];
+                     }
+-                } else {
++                } else if (add_mask) {
+                     ggml_vec_add_f32(n_kq, KQ, KQ, mask32);
+                 }
+             }
+@@ -9713,7 +9773,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+ 
+         ggml_barrier(params->threadpool);
+ 
+-        const int64_t dr = (nr + nchunk - 1) / nchunk;
++        int64_t dr = (nr + nchunk - 1) / nchunk;
+ 
+         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
+         const bool k_can_to_float = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16 ||
+@@ -9733,6 +9793,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+ #endif
+         use_tiled &= (DV % f32_epr == 0);
+ #endif
++        // whole tiles per chunk, a split tile converts its K and V rows twice
++        if (use_tiled && !disable_chunking && neq1 % Q_TILE_SZ == 0 && nr >= 4*nth*Q_TILE_SZ) {
++            dr     = MAX(1, dr/Q_TILE_SZ)*Q_TILE_SZ;
++            nchunk = (nr + dr - 1)/dr;
++        }
+         int current_chunk = ith;
+ 
+         while (current_chunk < nchunk) {
+@@ -10118,7 +10183,6 @@ static void ggml_compute_forward_ssm_conv_t(
+     const int nth = params->nth;
+ 
+     const int nc  = src1->ne[0]; // d_conv
+-    const int ncs = src0->ne[0]; // d_conv - 1 + n_t
+     const int nr  = src0->ne[1]; // d_inner
+     const int n_t =  dst->ne[1]; // tokens per sequence
+     const int n_s =  dst->ne[2]; // number of sequences in the batch
+@@ -10136,28 +10200,38 @@ static void ggml_compute_forward_ssm_conv_t(
+     // row range for this thread
+     const int ir0 = dr*ith;
+     const int ir1 = MIN(ir0 + dr, nr);
+-    const int ir  = ir1 - ir0;
++
++    // src0 is contiguous over the tokens and dst over the rows: compute along the tokens and transpose in small blocks
++    constexpr int NR = 16;
++    constexpr int NT = 64;
++    float tmp[NR][NT];
+ 
+     for (int i3 = 0; i3 < n_s; ++i3) {
+-        for (int i2 = 0; i2 < n_t; ++i2) {
+-            // {d_conv - 1 + n_t, d_inner, n_seqs}
+-            // sliding window
+-            const T * s = (const T *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
+-            const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
+-            T * x = (T *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
+-
+-            // TODO: transpose the output for smaller strides for big batches?
+-            // d_inner
+-            for (int i1 = 0; i1 < ir; ++i1) {
+-                // rowwise dot product
+-                // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
+-                float sumf = 0.0f;
+-
+-                // d_conv
+-                for (int i0 = 0; i0 < nc; ++i0) {
+-                    sumf += type_conversion_table<T>::to_f32(s[i0 + i1*ncs]) * c[i0 + i1*nc];
+-                }
+-                x[i1] = type_conversion_table<T>::from_f32(sumf);
++        for (int i2 = 0; i2 < n_t; i2 += NT) {
++            const int bt = MIN(NT, n_t - i2);
++            for (int i1 = ir0; i1 < ir1; i1 += NR) {
++                const int br = MIN(NR, ir1 - i1);
++                for (int r = 0; r < br; ++r) {
++                    // sliding window over {d_conv - 1 + n_t, d_inner, n_seqs}
++                    const T     * s = (const T     *) ((const char *) src0->data + (i1 + r)*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2]));
++                    const float * c = (const float *) ((const char *) src1->data + (i1 + r)*(src1->nb[1])); // {d_conv, d_inner}
++                    float * o = tmp[r];
++                    for (int t = 0; t < bt; ++t) {
++                        o[t] = 0.0f;
++                    }
++                    for (int i0 = 0; i0 < nc; ++i0) {
++                        const float ci = c[i0];
++                        for (int t = 0; t < bt; ++t) {
++                            o[t] += type_conversion_table<T>::to_f32(s[t + i0]) * ci;
++                        }
++                    }
++                }
++                for (int t = 0; t < bt; ++t) {
++                    T * x = (T *) ((char *) dst->data + i1*(dst->nb[0]) + (i2 + t)*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
++                    for (int r = 0; r < br; ++r) {
++                        x[r] = type_conversion_table<T>::from_f32(tmp[r][t]);
++                    }
++                }
+             }
+         }
+     }

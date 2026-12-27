@@ -1,0 +1,232 @@
+diff --git a/src/ggml-cpu/common.h b/src/ggml-cpu/common.h
+index 2c62e69..64a7890 100644
+--- a/src/ggml-cpu/common.h
++++ b/src/ggml-cpu/common.h
+@@ -9,6 +9,10 @@
+ #define GGML_FA_TILE_Q  64
+ #define GGML_FA_TILE_KV 64
+ 
++// GATED_DELTA_NET with MMA: tokens per update of the state, and the floats of scratch per thread that this takes
++#define GGML_GDN_BLOCK 16
++#define GGML_GDN_BLOCK_SCRATCH(S_v) (8*GGML_GDN_BLOCK*(S_v) + 2*GGML_GDN_BLOCK*GGML_GDN_BLOCK)
++
+ #ifdef __cplusplus
+ 
+ #include <utility>
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 156a86d..9eed2a7 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -3320,7 +3320,7 @@ struct ggml_cplan ggml_graph_plan(
+                         const int64_t S_v  = node->src[2]->ne[0];
+                         const int64_t K    = ggml_get_op_params_i32(node, 0);
+                         const bool    keep = node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
+-                        const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 3 * S_v : 0);
++                        const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 3 * S_v : 0) + GGML_GDN_BLOCK_SCRATCH(S_v);
+                         cur = per_thread * sizeof(float) * n_tasks;
+                     } break;
+                 case GGML_OP_COUNT:
+diff --git a/src/ggml-cpu/ops.cpp b/src/ggml-cpu/ops.cpp
+index 275cd82..ceb70e0 100644
+--- a/src/ggml-cpu/ops.cpp
++++ b/src/ggml-cpu/ops.cpp
+@@ -11542,6 +11542,114 @@ static inline float gated_delta_net_mad_dot(int64_t n, float * GGML_RESTRICT y,
+     return res;
+ }
+ 
++#if defined(SIMD_GEMM_MMA)
++#define GGML_GDN_USE_BLOCKS
++
++// R = GGML_GDN_BLOCK tokens at once for the rows [j0, j0 + m) of the state M of one head, scalar gate
++//
++// token by token: M = g*M;  d = (v - M*k)*beta;  M = M + d*k^T;  out = M*q*scale
++// here M is updated once, after the last token. until then, with w[s] = product of the gates after token s and
++// c = product of all gates: M_t*x = c*(M*x) + sum_{s <= t} w[s]*d_s*(k_s . x)
++// so everything that touches the state is a matrix product: M*[k q] first, and M = c*M + (w*d)*k^T at the end
++template <typename T>
++static void gated_delta_net_block(
++        int64_t S_v, int64_t j0, int64_t m, float * M,
++        const char * q, size_t nbq, const char * k, size_t nbk, const char * v, size_t nbv,
++        const char * g, size_t nbg, const char * b, size_t nbb,
++        float * out, int64_t out_stride, float scale, float * work) {
++    constexpr int R = GGML_GDN_BLOCK;
++
++    float * kr  = work;            // [R][S_v]    k
++    float * kq  = kr  +   R*S_v;   // [S_v][2*R]  k | q, transposed
++    float * mx  = kq  + 2*R*S_v;   // [m][2*R]    M*k | M*q
++    float * mxt = mx  + 2*R*S_v;   // [2*R][m]
++    float * d   = mxt + 2*R*S_v;   // [R][m], at the end [m][R] in mx
++    float * kk  = d   +   R*S_v;   // [R][2*R]    k_s . k_t | k_s . q_t
++
++    for (int t = 0; t < R; t++) {
++        const T * k_t = (const T *) (k + t*nbk);
++        const T * q_t = (const T *) (q + t*nbq);
++        for (int64_t i = 0; i < S_v; i++) {
++            const float kf = type_conversion_table<T>::to_f32(k_t[i]);
++            kr[t*S_v + i]       = kf;
++            kq[i*2*R + t]       = kf;
++            kq[i*2*R + R + t]   = type_conversion_table<T>::to_f32(q_t[i]);
++        }
++    }
++
++    memset(mx, 0, m*2*R*sizeof(float));
++    memset(kk, 0, R*2*R*sizeof(float));
++    simd_gemm(mx, M,  kq, m, S_v, 2*R);
++    simd_gemm(kk, kr, kq, R, S_v, 2*R);
++
++    for (int64_t j = 0; j < m; j++) {
++        for (int t = 0; t < 2*R; t++) {
++            mxt[t*m + j] = mx[j*2*R + t];
++        }
++    }
++
++    float w[R];
++    float c = 1.0f;
++
++    for (int t = 0; t < R; t++) {
++        const float gate = expf(*(const float *) (g + t*nbg));
++        const float beta =      *(const float *) (b + t*nbb);
++        const T   * v_t  = (const T *) (v + t*nbv) + j0;
++
++        c *= gate;
++        for (int s = 0; s < t; s++) {
++            w[s] *= gate;
++        }
++        w[t] = 1.0f;
++
++        float * GGML_RESTRICT d_t = d   + t*m;
++        float * GGML_RESTRICT mk  = mxt + t*m;
++        float * GGML_RESTRICT mq  = mxt + (R + t)*m;
++        float * GGML_RESTRICT o   = out + t*out_stride;
++
++        ggml_vec_scale_f32(m, mk, c);
++        ggml_vec_scale_f32(m, mq, c);
++        for (int s = 0; s < t; s++) {
++            const float * GGML_RESTRICT d_s = d + s*m;
++            const float fk = w[s]*kk[s*2*R + t];
++            const float fq = w[s]*kk[s*2*R + R + t];
++            for (int64_t j = 0; j < m; j++) {
++                mk[j] += d_s[j]*fk;
++                mq[j] += d_s[j]*fq;
++            }
++        }
++        const float fq = kk[t*2*R + R + t];
++        for (int64_t j = 0; j < m; j++) {
++            d_t[j] = (type_conversion_table<T>::to_f32(v_t[j]) - mk[j])*beta;
++            o[j]   = (mq[j] + d_t[j]*fq)*scale;
++        }
++    }
++
++    for (int64_t j = 0; j < m; j++) {
++        for (int s = 0; s < R; s++) {
++            mx[j*R + s] = w[s]*d[s*m + j];
++        }
++    }
++    ggml_vec_scale_f32(m*S_v, M, c);
++    simd_gemm(M, mx, kr, m, R, S_v);
++}
++#endif
++
++// the number of tokens that are computed in blocks of GGML_GDN_BLOCK
++static int64_t gated_delta_net_n_block_tokens(const ggml_tensor * dst) {
++#if defined(GGML_GDN_USE_BLOCKS)
++    const ggml_tensor * v = dst->src[2];
++    // with snapshots the last K tokens go one by one
++    const int64_t K = ggml_get_op_params_i32(dst, 0);
++    const int64_t n = v->ne[2] - (K > 1 ? K : 0);
++    if (dst->src[3]->ne[0] == 1 && v->ne[0] > 1 && v->ne[0] % 16 == 0 && n >= GGML_GDN_BLOCK) {
++        return n - n % GGML_GDN_BLOCK;
++    }
++#endif
++    GGML_UNUSED(dst);
++    return 0;
++}
++
+ // the rows of the state do not depend on each other: a unit of work is one of n_blk blocks of rows of one (head, seq)
+ // T: type of q, k and v
+ template <typename T>
+@@ -11603,7 +11711,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     // q, k and v rows that are not F32 are converted to F32 rows in the work buffer
+     constexpr bool convert_qkv = !std::is_same_v<T, float>;
+ 
+-    const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (convert_qkv ? 3 * S_v : 0);
++    const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (convert_qkv ? 3 * S_v : 0) + GGML_GDN_BLOCK_SCRATCH(S_v);
++    const int64_t n_block_tokens = gated_delta_net_n_block_tokens(dst);
+     const int ith = params->ith;
+     GGML_ASSERT(params->wsize >= (params->nth * per_thread + CACHE_LINE_SIZE_F32) * sizeof(float));
+ 
+@@ -11633,8 +11742,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+ 
+     for (int64_t iu = ir0; iu < ir1; ++iu) {
+         const int64_t ir  = iu / n_blk;
+-        const int64_t j0  = (iu % n_blk)     * S_v / n_blk; // rows of the state
+-        const int64_t j1  = (iu % n_blk + 1) * S_v / n_blk;
++        const int64_t nj  = n_block_tokens > 0 ? 4 : 1;                // whole MMA kernels
++        const int64_t j0  = (iu % n_blk)     * (S_v / nj) / n_blk * nj; // rows of the state
++        const int64_t j1  = (iu % n_blk + 1) * (S_v / nj) / n_blk * nj;
+ 
+         const int64_t iv1 = ir % H; // head_index
+         const int64_t iv3 = ir / H; // sequence
+@@ -11701,7 +11811,20 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+         // attn output pointer for first token of this (head, seq)
+         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+ 
+-        for (int64_t t = 0; t < n_tokens; t++) {
++#if defined(GGML_GDN_USE_BLOCKS)
++        for (int64_t t = 0; t < n_block_tokens; t += GGML_GDN_BLOCK) {
++            gated_delta_net_block<T>(S_v, j0, j1 - j0, s_out + j0 * S_v,
++                (const char *) src_q->data    + iq3 * nbq3 + t * nbq2 + iq1 * nbq1, nbq2,
++                (const char *) src_k->data    + ik3 * nbk3 + t * nbk2 + ik1 * nbk1, nbk2,
++                (const char *) src_v->data    + iv3 * nbv3 + t * nbv2 + iv1 * nbv1, nbv2,
++                (const char *) src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1, nbg2,
++                (const char *) src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1, nbb2,
++                attn_data + j0, S_v * H, scale, delta + per_thread - GGML_GDN_BLOCK_SCRATCH(S_v));
++            attn_data += GGML_GDN_BLOCK * S_v * H;
++        }
++#endif
++
++        for (int64_t t = n_block_tokens; t < n_tokens; t++) {
+             const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
+             const T * k_t = (const T *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
+             const T * v_t = (const T *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+@@ -11791,7 +11914,12 @@ static void ggml_compute_forward_gated_delta_net_t(
+     int nth_scaled = nth * 4;
+ 
+     // not enough heads for that: split the rows of their states, too
+-    const int64_t n_blk = nth == 1 ? 1 : MAX(1, MIN(V->ne[0]/8, (nth_scaled + nr - 1) / nr));
++    int64_t n_blk = nth == 1 ? 1 : MAX(1, MIN(V->ne[0]/8, (nth_scaled + nr - 1) / nr));
++    if (nth > 1 && gated_delta_net_n_block_tokens(dst) > 0) {
++        // a part of the work on a block of tokens is repeated for each block of rows: as few blocks as the balance allows
++        n_blk = nth % nr == 0 ? nth / nr : (2*nth + nr - 1) / nr;
++        n_blk = MAX(1, MIN(V->ne[0]/8, n_blk));
++    }
+     nr *= n_blk;
+ 
+     int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
+diff --git a/src/ggml-cpu/unary-ops.cpp b/src/ggml-cpu/unary-ops.cpp
+index f5d57d6..629b520 100644
+--- a/src/ggml-cpu/unary-ops.cpp
++++ b/src/ggml-cpu/unary-ops.cpp
+@@ -1,4 +1,5 @@
+ #include "unary-ops.h"
++#include "vec.h"
+ 
+ static inline float op_abs(float x) {
+     return fabsf(x);
+@@ -102,7 +103,15 @@ static inline void vec_unary_op(int64_t n, dst_t * y, const src0_t * x) {
+     constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
+     constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
+ 
+-    for (int i = 0; i < n; i++) {
++    int i = 0;
++#if defined(__POWER9_VECTOR__)
++    if constexpr (op == op_sigmoid && std::is_same_v<src0_t, float> && std::is_same_v<dst_t, float>) {
++        for (; i + 4 <= n; i += 4) {
++            vec_xst(ggml_v_sigmoid(vec_xl(0L, x + i)), 0L, y + i);
++        }
++    }
++#endif
++    for (; i < n; i++) {
+         y[i] = f32_to_dst(op(src0_to_f32(x[i])));
+     }
+ }

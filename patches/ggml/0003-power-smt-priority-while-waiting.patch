@@ -1,0 +1,44 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index a116b60..867435d 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -549,10 +549,23 @@ static inline void ggml_thread_cpu_relax(void) {
+         __asm__ __volatile__ (".4byte 0x100000F");
+     #endif
+ }
++#elif defined(__powerpc64__) || defined(_ARCH_PPC64)
++#define GGML_CPU_RELAX_PRIO
++// SMT thread priority low: the siblings on the core get the decode slots while this thread waits
++static inline void ggml_thread_cpu_relax(void) {
++    __asm__ volatile("or 1,1,1" ::: "memory");
++}
+ #else
+ static inline void ggml_thread_cpu_relax(void) {;}
+ #endif
+ 
++// call after every wait loop that used ggml_thread_cpu_relax
++static inline void ggml_thread_cpu_relax_end(void) {
++#ifdef GGML_CPU_RELAX_PRIO
++    __asm__ volatile("or 2,2,2" ::: "memory"); // back to medium, the default priority
++#endif
++}
++
+ //
+ // NUMA support
+ //
+@@ -615,6 +628,7 @@ void ggml_barrier(struct ggml_threadpool * tp) {
+     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
+         ggml_thread_cpu_relax();
+     }
++    ggml_thread_cpu_relax_end();
+ 
+     // exit barrier (full seq-cst fence)
+     // TSAN doesn't support standalone fence yet, we use a dummy read-modify-write instead
+@@ -3417,6 +3431,7 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state *
+         // No new work. Keep polling.
+         ggml_thread_cpu_relax();
+     }
++    ggml_thread_cpu_relax_end();
+ 
+     return state->pending;
+ }

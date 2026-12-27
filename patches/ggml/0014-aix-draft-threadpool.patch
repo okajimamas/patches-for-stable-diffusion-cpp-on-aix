@@ -1,0 +1,17 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index ebd9b0d..b9cbd89 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -3544,6 +3544,12 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
+     if (ggml_thread_cpumask_is_valid(state->cpumask)) {
+         ggml_thread_apply_affinity(state->cpumask);
+     }
++#if defined(_AIX)
++    else {
++        // a new thread is bound to the CPU of the thread that created it
++        bindprocessor(BINDTHREAD, thread_self(), PROCESSOR_CLASS_ANY);
++    }
++#endif
+ 
+     while (true) {
+         // Check if we need to sleep

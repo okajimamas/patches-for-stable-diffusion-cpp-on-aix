@@ -1,0 +1,315 @@
+diff --git a/src/ggml-cpu/arch/powerpc/quants.c b/src/ggml-cpu/arch/powerpc/quants.c
+index 663f527..a22a4e4 100644
+--- a/src/ggml-cpu/arch/powerpc/quants.c
++++ b/src/ggml-cpu/arch/powerpc/quants.c
+@@ -1201,7 +1201,11 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+             vector signed int vscales_h = vec_unpackh(vscales);
+             vector signed int vs0 = vec_splat(vscales_h, 0);
+             vector signed int vs1 = vec_splat(vscales_h, 1);
++#if defined(__BIG_ENDIAN__)
++            vscales = vec_sld(vscales, vscales, 4);
++#else
+             vscales = vec_sld(vscales, vscales, 12);
++#endif
+ 
+             vsumi0 = vec_add(vec_mul(qv00, vs0), vsumi0);
+             vsumi1 = vec_add(vec_mul(qv10, vs0), vsumi1);
+@@ -2026,7 +2030,6 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ 
+ #if defined(__POWER9_VECTOR__)
+     const vector unsigned char v0 = vec_splats((unsigned char)0x0);
+-    const vector unsigned short vsign = vec_splats((unsigned short)0x8000);
+ 
+     vector float vsumf0 = vec_splats(0.0f);
+     vector float vsumf1 = vec_splats(0.0f);
+@@ -2081,7 +2084,11 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ 
+             vector signed short vscales01 = (vector signed short)vec_splats((uint16_t)(2*ls0+1));
+             vector signed short vscales23 = (vector signed short)vec_splats((uint16_t)(2*ls1+1));
++#if defined(__BIG_ENDIAN__)
++            vector signed short vscales = vec_sld(vscales01, vscales23, 8);
++#else
+             vector signed short vscales = vec_sld(vscales23, vscales01, 8);
++#endif
+ 
+             vsumi0 = vec_msum(qv0, vscales01, vsumi0);
+             vsumi1 = vec_msum(qv1, vscales01, vsumi1);
+@@ -2092,11 +2099,15 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+             qs += 4;
+             q8ysums = vec_mergeh(q8ysums, (vector signed short)v0);
+ 
++#if defined(__BIG_ENDIAN__)
++            vector signed short qxh = (vector signed short)vec_sld(vec_splats(qh[0]), vec_splats(qh[1]), 8);
++#else
+             vector signed short qxh = (vector signed short)vec_sld(vec_splats(qh[1]), vec_splats(qh[0]), 8);
++#endif
+             qh += 2;
+             vector __bool short vsel = vec_cmpge(qxh, (vector signed short)v0);
+ 
+-            vector signed short q8ysum = vec_sel((vector signed short)vec_xor((vector unsigned short)q8ysums, vsign), q8ysums, vsel);
++            vector signed short q8ysum = vec_sel(vec_sub((vector signed short)v0, q8ysums), q8ysums, vsel);
+ 
+             vsumi8 = vec_add(vec_mule(q8ysum, vscales), vsumi8);
+         }
+diff --git a/src/ggml-cpu/tiled/tiled-kernel.cpp b/src/ggml-cpu/tiled/tiled-kernel.cpp
+index 5819ac0..828759d 100644
+--- a/src/ggml-cpu/tiled/tiled-kernel.cpp
++++ b/src/ggml-cpu/tiled/tiled-kernel.cpp
+@@ -8,6 +8,11 @@
+ 
+ #if defined(__AVX512VNNI__) || defined(__AVX2__) || defined(__AVX__)
+ #include <immintrin.h>
++#elif defined(TILED_MMA)
++#include <altivec.h>
++#undef bool
++#undef vector
++#undef pixel
+ #endif
+ 
+ 
+@@ -496,6 +501,142 @@ static void tiled_run_microtile_avx(const tiled_tile_src0 & src0, const tiled_ti
+ 
+ #endif // __AVX__ && !__AVX2__
+ 
++#if defined(TILED_MMA)
++// POWER10+ MMA, big endian. tiled_repack_src0/src1 transpose every 4 rows x 16 bytes in place, so the
++// vector at (row 4*b + g, byte 16*t) holds elements 16*t + 4*g .. +3 of rows 4*b .. 4*b+3. That is the
++// operand layout of xvi8ger4 (signed x unsigned), whose 4x4 accumulator takes 64 products per instruction.
++typedef __vector unsigned char tiled_vu8;
++typedef __vector signed int    tiled_vi32;
++typedef __vector signed short  tiled_vi16;
++typedef __vector float         tiled_vf32;
++
++static inline void tiled_transpose4(tiled_vi32 & a, tiled_vi32 & b, tiled_vi32 & c, tiled_vi32 & d) {
++    const tiled_vi32 ac0 = vec_mergeh(a, c), ac1 = vec_mergel(a, c);
++    const tiled_vi32 bd0 = vec_mergeh(b, d), bd1 = vec_mergel(b, d);
++    a = vec_mergeh(ac0, bd0); b = vec_mergel(ac0, bd0);
++    c = vec_mergeh(ac1, bd1); d = vec_mergel(ac1, bd1);
++}
++
++// transpose 4x4 words in place over n_rows rows (rounded up to 4) of row_words words
++static void tiled_transpose_rows4(int32_t * base, int n_rows, int row_words) {
++    for (int r = 0; r < n_rows; r += 4) {
++        for (int t = 0; t < row_words; t += 4) {
++            int32_t * p = base + r * row_words + t;
++            tiled_vi32 a = vec_xl(0L, p), b = vec_xl(0L, p + row_words), c = vec_xl(0L, p + 2 * row_words), d = vec_xl(0L, p + 3 * row_words);
++            tiled_transpose4(a, b, c, d);
++            vec_xst(a, 0L, p); vec_xst(b, 0L, p + row_words); vec_xst(c, 0L, p + 2 * row_words); vec_xst(d, 0L, p + 3 * row_words);
++        }
++    }
++}
++
++template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
++static void tiled_run_microtile_mma(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
++                                    int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
++    constexpr int NB = TILED_TILE_K / SUBBLK;
++    constexpr int NS = SUBBLK / 16;
++    const int nkr  = (NK > 0) ? NK : num_k;
++    const int seff = (NK > 0) ? 0 : slab;
++    const long qk_stride = nkr * TILED_TILE_K;
++    const int  nb_stride = NB * nkr;
++    const int  nb_off    = seff * NB;
++    const int  bs_stride = (nkr == 1) ? TILED_TILE_ROWS : TILED_MICRO;
++
++    const uint8_t * w0 = src0.q + i0 * qk_stride + seff * TILED_TILE_K;
++    const uint8_t * a0 = (const uint8_t *) src1.q + j0 * qk_stride + seff * TILED_TILE_K;
++    const int32_t * sc = src0.scales + i0 * nb_stride + nb_off;
++    const int32_t * mn = (HAS_MIN ? src0.mins : src0.scales) + i0 * nb_stride + nb_off;
++    const int32_t * bs = src1.bsums + seff * TILED_MICRO * bs_stride + j0;
++
++    // sum over subblocks of (min or scale) * bsum, needed for the min or the bias correction:
++    // two subblocks per rank-2 int16 update
++    tiled_vi16 px[4][NB / 2], bx[4][NB / 2];
++    constexpr bool HAS_AUX = HAS_MIN || BIAS != 0;
++    if constexpr (HAS_AUX) {
++        const __vector unsigned int s16 = vec_splats(16u);
++        const tiled_vi32 lo = vec_splats(0xffff);
++        for (int b = 0; b < 4; b++) {
++            for (int s = 0; s < NB; s += 2) {
++                const int32_t * p = mn + (b * 4 + (s & 3)) * nb_stride + (s & ~3);
++                px[b][s / 2] = (tiled_vi16) vec_or(vec_sl(vec_xl(0L, p), s16), vec_and(vec_xl(0L, p + nb_stride), lo));
++                tiled_vi32 u = vec_xl(0L, bs + (s * NS) * bs_stride + b * 4), v = vec_xl(0L, bs + ((s + 1) * NS) * bs_stride + b * 4);
++                if constexpr (NS == 2) {
++                    u = vec_add(u, vec_xl(0L, bs + (s * NS + 1) * bs_stride + b * 4));
++                    v = vec_add(v, vec_xl(0L, bs + ((s + 1) * NS + 1) * bs_stride + b * 4));
++                }
++                bx[b][s / 2] = (tiled_vi16) vec_or(vec_sl(u, s16), vec_and(v, lo));
++            }
++        }
++    }
++
++    // two groups of 4 activations against all four groups of 4 weight rows: 8 accumulators
++    for (int ab = 0; ab < 4; ab += 2) {
++        tiled_vi32 sum[8][4];
++        memset(sum, 0, sizeof(sum));
++        for (int s = 0; s < NB; s++) {
++            __vector_quad q0, q1, q2, q3, q4, q5, q6, q7;
++            __builtin_mma_xxsetaccz(&q0); __builtin_mma_xxsetaccz(&q1); __builtin_mma_xxsetaccz(&q2); __builtin_mma_xxsetaccz(&q3);
++            __builtin_mma_xxsetaccz(&q4); __builtin_mma_xxsetaccz(&q5); __builtin_mma_xxsetaccz(&q6); __builtin_mma_xxsetaccz(&q7);
++#pragma GCC unroll 8
++            for (int k = 0; k < SUBBLK / 4; k++) {
++                const long off = (k & 3) * qk_stride + s * SUBBLK + (k >> 2) * 16;
++                const uint8_t * w = w0 + off;
++                const uint8_t * a = a0 + ab * 4 * qk_stride + off;
++                tiled_vu8 x0 = vec_xl(0L, a), x1 = vec_xl(4 * qk_stride, a);
++                tiled_vu8 y0 = vec_xl(0L, w), y1 = vec_xl(4 * qk_stride, w), y2 = vec_xl(8 * qk_stride, w), y3 = vec_xl(12 * qk_stride, w);
++                __builtin_mma_xvi8ger4pp(&q0, x0, y0); __builtin_mma_xvi8ger4pp(&q1, x0, y1);
++                __builtin_mma_xvi8ger4pp(&q2, x0, y2); __builtin_mma_xvi8ger4pp(&q3, x0, y3);
++                __builtin_mma_xvi8ger4pp(&q4, x1, y0); __builtin_mma_xvi8ger4pp(&q5, x1, y1);
++                __builtin_mma_xvi8ger4pp(&q6, x1, y2); __builtin_mma_xvi8ger4pp(&q7, x1, y3);
++            }
++            tiled_vi32 o[8][4];
++            __builtin_mma_disassemble_acc(o[0], &q0); __builtin_mma_disassemble_acc(o[1], &q1);
++            __builtin_mma_disassemble_acc(o[2], &q2); __builtin_mma_disassemble_acc(o[3], &q3);
++            __builtin_mma_disassemble_acc(o[4], &q4); __builtin_mma_disassemble_acc(o[5], &q5);
++            __builtin_mma_disassemble_acc(o[6], &q6); __builtin_mma_disassemble_acc(o[7], &q7);
++#pragma GCC unroll 8
++            for (int g = 0; g < 8; g++) {
++                const tiled_vi32 m = vec_xl(0L, sc + ((g & 3) * 4 + (s & 3)) * nb_stride + (s & ~3));
++#pragma GCC unroll 4
++                for (int r = 0; r < 4; r++) {
++                    sum[g][r] = vec_add(sum[g][r], vec_mul(o[g][r], m));
++                }
++            }
++        }
++        for (int g = 0; g < 8; g++) {
++            const int wb = g & 3, act = ab + g / 4;
++            tiled_vi32 * t = sum[g];
++            tiled_vi32 x[4];
++            if constexpr (HAS_AUX) {
++                __vector_quad q;
++                __builtin_mma_xxsetaccz(&q);
++#pragma GCC unroll 8
++                for (int s = 0; s < NB / 2; s++) {
++                    __builtin_mma_xvi16ger2pp(&q, (tiled_vu8) bx[act][s], (tiled_vu8) px[wb][s]);
++                }
++                __builtin_mma_disassemble_acc(x, &q);
++                if constexpr (!HAS_MIN) {
++                    const tiled_vi32 bias = vec_splats(BIAS);
++                    for (int r = 0; r < 4; r++) { t[r] = vec_sub(t[r], vec_mul(x[r], bias)); }
++                }
++            }
++            // rows are activations here, buf rows are weights
++            tiled_transpose4(t[0], t[1], t[2], t[3]);
++            if constexpr (HAS_MIN) { tiled_transpose4(x[0], x[1], x[2], x[3]); }
++            const tiled_vf32 da = vec_xl(0L, src1.d + seff * TILED_MICRO + j0 + act * 4);
++            for (int r = 0; r < 4; r++) {
++                const int wr = i0 + wb * 4 + r;
++                tiled_vf32 f = vec_mul(vec_ctf(t[r], 0), vec_splats(src0.d[seff * TILED_MICRO + wr]));
++                if constexpr (HAS_MIN) {
++                    f = vec_nmsub(vec_ctf(x[r], 0), vec_splats(src0.dmin[seff * TILED_MICRO + wr]), f);
++                }
++                float * p = buf + wr * buf_stride + j0 + act * 4;
++                vec_xst(vec_madd(f, da, vec_xl(0L, p)), 0L, p);
++            }
++        }
++    }
++}
++#endif // TILED_MMA
++
+ // main microtile entry point. num_k = K-blocks per row (the narrow path reads num_k slabs at row
+ // stride num_k*256 so each weight row is one long stream); slab = this call's slab. num_k=1,
+ // slab=0 is the standard single-slab path.
+@@ -524,6 +665,12 @@ void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & s
+     } else {
+         tiled_run_microtile_avx<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+     }
++#elif defined(TILED_MMA)
++    if (standard) {
++        tiled_run_microtile_mma<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
++    } else {
++        tiled_run_microtile_mma<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
++    }
+ #else
+     if (standard) {
+         tiled_run_microtile_scalar<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+@@ -654,6 +801,12 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+         }
+     }
+ }
++#elif defined(TILED_MMA)
++void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
++    GGML_UNUSED(bias);
++    const int row_words = num_k * TILED_TILE_K / 4;
++    tiled_transpose_rows4((int32_t *) src1->q + row0 * row_words, TILED_MICRO, row_words);
++}
+ #else
+ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+     GGML_UNUSED(src1); GGML_UNUSED(row0); GGML_UNUSED(num_k); GGML_UNUSED(bias);
+@@ -703,6 +856,12 @@ void tiled_repack_src0(tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS,
+             tile->mins[r * nb_stride + slab * NB] = corr_val;
+         }
+     }
++#elif defined(TILED_MMA)
++    GGML_UNUSED(BIAS); GGML_UNUSED(corr);
++    constexpr int NB = TILED_TILE_K / SUBBLK;
++    tiled_transpose_rows4((int32_t *) tile->q, n_rows, num_k * TILED_TILE_K / 4);
++    tiled_transpose_rows4(tile->scales, n_rows, NB * num_k);
++    tiled_transpose_rows4(tile->mins, n_rows, NB * num_k);
+ #else
+     GGML_UNUSED(tile); GGML_UNUSED(n_rows); GGML_UNUSED(num_k); GGML_UNUSED(BIAS); GGML_UNUSED(corr);
+ #endif
+diff --git a/src/ggml-cpu/tiled/tiled-kernel.h b/src/ggml-cpu/tiled/tiled-kernel.h
+index 1a97f40..64fea36 100644
+--- a/src/ggml-cpu/tiled/tiled-kernel.h
++++ b/src/ggml-cpu/tiled/tiled-kernel.h
+@@ -15,6 +15,10 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#if defined(__MMA__) && defined(__BIG_ENDIAN__)
++#define TILED_MMA // Matrix-Multiply Assist kernels, tested on big endian only
++#endif
++
+ #if defined(__AVX2__)
+ #include <immintrin.h>
+ #endif
+diff --git a/src/ggml-cpu/tiled/tiled.cpp b/src/ggml-cpu/tiled/tiled.cpp
+index 16465ac..baa1edd 100644
+--- a/src/ggml-cpu/tiled/tiled.cpp
++++ b/src/ggml-cpu/tiled/tiled.cpp
+@@ -17,6 +17,15 @@
+ 
+ #define UNUSED GGML_UNUSED
+ 
++// two 4-byte grid entries as one 8-byte group, first entry at the lower address
++static inline uint64_t tiled_grid_pair(uint32_t first, uint32_t second) {
++#if defined(__BIG_ENDIAN__)
++    return (uint64_t) first << 32 | second;
++#else
++    return (uint64_t) second << 32 | first;
++#endif
++}
++
+ // unpack routines for various quant types src0
+ static void tiled_unpack_src0(const block_q4_K * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
+     GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
+@@ -403,7 +412,7 @@ static void tiled_unpack_src0(const block_iq3_xxs * rows, int64_t row_stride, in
+                 tile->scales[s_off + ib32] = (int32_t) (2 * (aux32 >> 28) + 1);
+                 for (int l = 0; l < 4; l++) {
+                     // bytes 8*l .. 8*l+7: low entry e1 (4 values) then high entry e2 (4 values)
+-                    g[l] = (uint64_t) iq3xxs_grid[qs[2 * l + 1]] << 32 | iq3xxs_grid[qs[2 * l + 0]];
++                    g[l] = tiled_grid_pair(iq3xxs_grid[qs[2 * l + 0]], iq3xxs_grid[qs[2 * l + 1]]);
+                     signs4[l] = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
+                 }
+                 tiled_unpk_sign32(g[0], g[1], g[2], g[3], signs4, &tile->q[q_off + 32 * ib32]);
+@@ -439,8 +448,8 @@ static void tiled_unpack_src0(const block_iq3_s * rows, int64_t row_stride, int
+                     uint64_t g[4];
+                     for (int l = 0; l < 4; l++) {
+                         // bytes 8*l .. 8*l+7: low entry e1 (4 values) then high entry e2 (4 values)
+-                        g[l] = (uint64_t) iq3s_grid[qs[2 * l + 1] | ((qh[h] << (7 - 2 * l)) & 256)] << 32
+-                             |  iq3s_grid[qs[2 * l + 0] | ((qh[h] << (8 - 2 * l)) & 256)];
++                        g[l] = tiled_grid_pair(iq3s_grid[qs[2 * l + 0] | ((qh[h] << (8 - 2 * l)) & 256)],
++                                               iq3s_grid[qs[2 * l + 1] | ((qh[h] << (7 - 2 * l)) & 256)]);
+                     }
+                     tiled_unpk_sign32(g[0], g[1], g[2], g[3], signs, &tile->q[q_off + (ib32 + h) * 32]);
+                     qs += 8;
+@@ -594,7 +603,7 @@ static bool ggml_tiled_matmul_forced(void) {
+ // hard constraints shared by the MUL_MAT and MUL_MAT_ID entries; the src0 type gate is the
+ // entries' type switch
+ 
+-#if !defined(__AVX512VNNI__) && !defined(__AVX2__) && !defined(__AVX__)
++#if !defined(__AVX512VNNI__) && !defined(__AVX2__) && !defined(__AVX__) && !defined(TILED_MMA)
+ static bool ggml_tiled_supported(const ggml_tensor * dst) {
+     UNUSED(dst);
+     return false;

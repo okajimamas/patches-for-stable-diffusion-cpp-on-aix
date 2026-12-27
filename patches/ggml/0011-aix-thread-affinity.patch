@@ -1,0 +1,38 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 18668a4..ebd9b0d 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -2963,6 +2963,33 @@ static bool ggml_thread_apply_priority(int32_t prio) {
+     return true;
+ }
+ 
++#elif defined(_AIX)
++#include <sys/processor.h>
++#include <sys/thread.h>
++
++// bindprocessor takes one logical CPU: applied when the mask of the thread has a single bit (--cpu-strict 1)
++static bool ggml_thread_apply_affinity(const bool * mask) {
++    int cpu = -1;
++    for (int i = 0; i < GGML_MAX_N_THREADS; i++) {
++        if (mask[i]) {
++            if (cpu >= 0) {
++                return true;
++            }
++            cpu = i;
++        }
++    }
++    if (cpu >= 0 && bindprocessor(BINDTHREAD, thread_self(), cpu) != 0) {
++        fprintf(stderr, "warn: failed to bind a thread to CPU %d: %s\n", cpu, strerror(errno));
++        return false;
++    }
++    return true;
++}
++
++static bool ggml_thread_apply_priority(int32_t prio) {
++    UNUSED(prio);
++    return true;
++}
++
+ #else // unsupported platforms
+ 
+ static bool ggml_thread_apply_affinity(const bool * mask) {

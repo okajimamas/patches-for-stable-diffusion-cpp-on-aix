@@ -1,0 +1,29 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 4e8e38b..c28ad23 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -58,7 +58,11 @@
+ // Note: once we move threading into a separate C++ file
+ // will use std::hardware_destructive_interference_size instead of hardcoding it here
+ // and we'll use C++ attribute syntax.
++#if defined(__powerpc64__) || defined(_ARCH_PPC64)
++#define GGML_CACHE_LINE  128
++#else
+ #define GGML_CACHE_LINE  64
++#endif
+ 
+ #if defined(__clang__) || defined(__GNUC__)
+ #define GGML_CACHE_ALIGN __attribute__((aligned(GGML_CACHE_LINE)))
+diff --git a/src/ggml.c b/src/ggml.c
+index 285c580..8b72894 100644
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -345,6 +345,8 @@ void ggml_log_callback_default(enum ggml_log_level level, const char * text, voi
+ void * ggml_aligned_malloc(size_t size) {
+ #if defined(__s390x__)
+     const int alignment = 256;
++#elif defined(__powerpc64__) || defined(_ARCH_PPC64)
++    const int alignment = 128; // cache line, struct ggml_threadpool relies on it
+ #else
+     const int alignment = 64;
+ #endif

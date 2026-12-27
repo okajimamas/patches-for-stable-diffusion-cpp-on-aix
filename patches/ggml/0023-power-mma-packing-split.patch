@@ -1,0 +1,260 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 9eed2a7..6db2048 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -1796,7 +1796,9 @@ static bool ggml_compute_forward_mul_mat_id_q8_0(
+     const size_t b2        = converted ? b1*ne11 : nb12;
+ 
+     const int64_t group  = llamafile_mmid_q8_0_group();
+-    const int64_t n_cols = (cne1 + 63)/64;
++    // the packed weights are used for all the columns of a unit: at most 128, about the same number in each
++    const int64_t n_cols = (cne1 + 127)/128;
++    const int64_t cols   = GGML_PAD((cne1 + n_cols - 1)/n_cols, 8);
+     const int64_t n_unit = (ne01 + group - 1)/group*n_cols;
+ 
+     // the load keeps the threads that come late from writing to the counter
+@@ -1804,11 +1806,14 @@ static bool ggml_compute_forward_mul_mat_id_q8_0(
+     while (atomic_load_explicit(next_group, memory_order_relaxed) - params->nth < n_unit &&
+            (unit = atomic_fetch_add_explicit(next_group, 1, memory_order_relaxed) - params->nth) < n_unit) {
+         const int64_t ir0 = unit/n_cols*group;
+-        const int64_t ir1 = unit%n_cols*64;
++        const int64_t ir1 = unit%n_cols*cols;
+ 
+-        const int64_t n = MIN(64, cne1 - ir1);
+-        const void  * b_rows[64];
+-        float       * d_cols[64];
++        const int64_t n = MIN(cols, cne1 - ir1);
++        if (n <= 0) {
++            continue;
++        }
++        const void  * b_rows[128];
++        float       * d_cols[128];
+         for (int64_t i = 0; i < n; i++) {
+             const int64_t id  = rows[ir1 + i].i1; // expert slot
+             const int64_t i12 = rows[ir1 + i].i2; // row in src1
+diff --git a/src/ggml-cpu/llamafile/sgemm.cpp b/src/ggml-cpu/llamafile/sgemm.cpp
+index 800ec45..d481c48 100644
+--- a/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -2368,10 +2368,17 @@ struct mma_instr<ggml_fp16_t> {
+ template <typename PA, typename PB, typename KERNEL>
+ static void ppc_matmul_tiled(int64_t m, int64_t n, int64_t k, int64_t kc, size_t size, int ith, int nth,
+                              PA && pack_A, PB && pack_B, KERNEL && kernel) {
+-    int64_t mc = 128;
+-    int64_t nc = 64;
++    static constexpr int64_t MC = 128;
++    static constexpr int64_t NC = 64;
+     kc = MIN(k, kc);
+-    // enough tiles for an even split
++
++    // Work of the busiest thread: the kernels and the rows and columns to pack, one of them takes about as long
++    // as PACK cells of the result
++    static constexpr int64_t PACK = 32;
++
++    // either tiles of the same size, more than threads for an even split ..
++    int64_t mc = MC;
++    int64_t nc = NC;
+     while (((m + mc - 1) / mc) * ((n + nc - 1) / nc) < 4 * (int64_t) nth && (mc > 16 || nc > 8)) {
+         if (mc > 16 && (mc >= 2 * nc || nc == 8)) {
+             mc /= 2;
+@@ -2382,11 +2389,47 @@ static void ppc_matmul_tiled(int64_t m, int64_t n, int64_t k, int64_t kc, size_t
+     const int64_t ytiles = (m + mc - 1) / mc;
+     const int64_t xtiles = (n + nc - 1) / nc;
+     const int64_t tiles  = xtiles * ytiles;
+-    const int64_t start  = tiles * ith / nth;
+-    const int64_t end    = tiles * (ith + 1) / nth;
+-    if (start >= end) {
++    const int64_t duty   = (tiles + nth - 1) / nth;
++    int64_t best = duty * mc * nc + PACK * ((duty + xtiles - 1) / xtiles * mc + duty * nc);
++
++    // .. or one rectangle per thread, ny * (nth / ny) of them
++    int64_t ny = 0;
++    for (int64_t y = 1; y <= nth; y++) {
++        if (nth % y != 0) {
++            continue;
++        }
++        const int64_t x    = nth / y;
++        const int64_t rows = (m / 16 + y - 1) / y * 16;
++        const int64_t cols = (n /  8 + x - 1) / x * 8;
++        const int64_t cost = rows * cols + PACK * (rows + (rows + MC - 1) / MC * cols);
++        if (cost < best) {
++            best = cost;
++            ny   = y;
++        }
++    }
++
++    int64_t start = tiles * ith / nth;
++    int64_t end   = tiles * (ith + 1) / nth;
++    int64_t i0 = 0, i1 = 0, j0 = 0, j1 = 0;
++    if (ny > 0) {
++        const int64_t nx = nth / ny;
++        const int64_t y  = ith / nx;
++        const int64_t x  = ith % nx;
++        i0 = m / 16 * y / ny * 16;
++        i1 = m / 16 * (y + 1) / ny * 16;
++        j0 = n / 8 * x / nx * 8;
++        j1 = n / 8 * (x + 1) / nx * 8;
++        if (i0 == i1 || j0 == j1) {
++            return;
++        }
++        // panels of about the same number of rows
++        const int64_t panels = (i1 - i0 + MC - 1) / MC;
++        mc = GGML_PAD((i1 - i0 + panels - 1) / panels, 16);
++        nc = MIN(NC, j1 - j0);
++    } else if (start >= end) {
+         return;
+     }
++
+     // too large for the default thread stack of AIX
+     const size_t size_A = mc * kc * size;
+     const size_t size_B = nc * kc * size;
+@@ -2394,23 +2437,32 @@ static void ppc_matmul_tiled(int64_t m, int64_t n, int64_t k, int64_t kc, size_t
+     GGML_ASSERT(buf);
+     vec_t * A_pack = (vec_t *) buf;
+     vec_t * B_pack = (vec_t *) (buf + size_A);
+-    for (int64_t job = start; job < end; ) {
+-        const int64_t y    = job / xtiles;
+-        const int64_t x0   = job % xtiles;
+-        const int64_t x1   = MIN(xtiles, x0 + end - job);
+-        const int64_t ii   = y * mc;
+-        const int64_t rows = MIN(mc, m - ii);
++
++    // the rows [ii, ii + rows) times the columns [jb, je)
++    auto panel = [&](int64_t ii, int64_t rows, int64_t jb, int64_t je) {
+         for (int64_t kk = 0; kk < k; kk += kc) {
+             const int64_t k_cur = MIN(kc, k - kk);
+             pack_A(ii, rows, kk, k_cur, A_pack);
+-            for (int64_t x = x0; x < x1; ++x) {
+-                const int64_t jj   = x * nc;
+-                const int64_t cols = MIN(nc, n - jj);
++            for (int64_t jj = jb; jj < je; jj += nc) {
++                const int64_t cols = MIN(nc, je - jj);
+                 pack_B(jj, cols, kk, k_cur, B_pack);
+                 kernel(ii, jj, rows, cols, k_cur, kk, A_pack, B_pack);
+             }
+         }
+-        job += x1 - x0;
++    };
++
++    if (ny > 0) {
++        for (int64_t ii = i0; ii < i1; ii += mc) {
++            panel(ii, MIN(mc, i1 - ii), j0, j1);
++        }
++    } else {
++        for (int64_t job = start; job < end; ) {
++            const int64_t y  = job / xtiles;
++            const int64_t x0 = job % xtiles;
++            const int64_t x1 = MIN(xtiles, x0 + end - job);
++            panel(y * mc, MIN(mc, m - y * mc), x0 * nc, MIN(n, x1 * nc));
++            job += x1 - x0;
++        }
+     }
+     ggml_aligned_free(buf, size_A + size_B);
+ }
+@@ -3011,22 +3063,20 @@ class tinyBLAS_Q0_PPC {
+     }
+ 
+     void matmul(int64_t m, int64_t n) {
+-        // KERNEL_Q0 computes 16 x 8, the edges are left to mnpack
+-        const int64_t m_aligned = m & ~(int64_t) 15;
++        // KERNEL_Q0 computes 16 x 8: the rows are padded with zeros, the last columns are left to mnpack
+         const int64_t n_aligned = n & ~(int64_t) 7;
+-        if (m_aligned == 0 || n_aligned == 0) {
++        if (m < 16 || n_aligned == 0) {
+             mnpack(0, m, 0, n);
+             return;
+         }
+-        matmul_tiled(m_aligned, n_aligned);
+-        mnpack(m_aligned, m, 0, n_aligned);
++        matmul_tiled(m, n_aligned);
+         mnpack(0, m, n_aligned, n);
+     }
+ 
+     // One group of at most MMID_ROWS rows of A for MUL_MAT_ID, on the calling thread: the n rows of B and
+     // the n result columns are scattered. The edges are padded with rows of zeros
+     static constexpr int64_t MMID_ROWS = 128;
+-    static constexpr int64_t MMID_COLS = 64;
++    static constexpr int64_t MMID_COLS = 128;
+ 
+     static void matmul_scattered(int64_t m, int64_t n, int64_t k, const block_q8_0 * A, int64_t lda,
+                                  const block_q8_0 * const * rows, float * const * cols) {
+@@ -3762,22 +3812,50 @@ class tinyBLAS_Q0_PPC {
+     }
+ 
+     void matmul_tiled(int64_t m, int64_t n) {
+-        ppc_matmul_tiled(m, n, k, 16, 4 * sizeof(vec_t), ith, nth,
++        ppc_matmul_tiled(GGML_PAD(m, 16), n, k, 16, 4 * sizeof(vec_t), ith, nth,
+             [&](int64_t ii, int64_t rows, int64_t kk, int64_t k_cur, vec_t * dst) {
+-                if constexpr(std::is_same_v<TA, block_q4_0>) {
+-                    packNormal_q4_fp16(A + ii * lda + kk, lda, rows, k_cur, (uint8_t *)dst);
+-                } else {
+-                    packNormal_q8_fp16(A + ii * lda + kk, lda, rows, k_cur, (uint8_t *)dst);
++                const int64_t full = MIN(rows, (m - ii) & ~(int64_t) 15);
++                pack_rows(A + ii * lda + kk, full, k_cur, dst);
++                if (full < rows) {
++                    // the last rows, on a copy that is padded with rows of zeros
++                    TA last[16 * 16] = {};
++                    for (int64_t i = ii + full; i < m; i++) {
++                        memcpy(last + (i - ii - full) * k_cur, A + i * lda + kk, k_cur * sizeof(TA));
++                    }
++                    tinyBLAS_Q0_PPC(k, nullptr, k_cur, nullptr, 0, nullptr, 0, 0, 1).pack_rows(last, 16, k_cur, dst + full * k_cur * 4);
+                 }
+             },
+             [&](int64_t jj, int64_t cols, int64_t kk, int64_t k_cur, vec_t * dst) {
+                 packNormal_q8_fp16(B + jj * ldb + kk, ldb, cols, k_cur, (uint8_t *)dst);
+             },
+             [&](int64_t ii, int64_t jj, int64_t rows, int64_t cols, int64_t k_cur, int64_t kk, vec_t * A_pack, vec_t * B_pack) {
+-                KERNEL_Q0(ii, jj, rows, cols, k_cur, kk, A_pack, B_pack);
++                const int64_t full = MIN(rows, (m - ii) & ~(int64_t) 15);
++                KERNEL_Q0(ii, jj, full, cols, k_cur, kk, A_pack, B_pack);
++                if (full < rows) {
++                    float last[16 * 64];
++                    tinyBLAS_Q0_PPC(k, nullptr, 0, nullptr, 0, last, 16, 0, 1).KERNEL_Q0(0, 0, 16, cols, k_cur, 0, A_pack + full * k_cur * 4, B_pack);
++                    for (int64_t j = 0; j < cols; j++) {
++                        float * c = C + (jj + j) * ldc + ii + full;
++                        for (int64_t i = 0; i < m - ii - full; i++) {
++                            c[i] = (kk == 0 ? 0.0f : c[i]) + last[j * 16 + i];
++                        }
++                    }
++                }
+             });
+     }
+ 
++    // rows of A for KERNEL_Q0
++    void pack_rows(const TA * a, int64_t rows, int64_t k_cur, vec_t * dst) {
++        if (rows == 0) {
++            return;
++        }
++        if constexpr(std::is_same_v<TA, block_q4_0>) {
++            packNormal_q4_fp16(a, lda, rows, k_cur, (uint8_t *)dst);
++        } else {
++            packNormal_q8_fp16(a, lda, rows, k_cur, (uint8_t *)dst);
++        }
++    }
++
+     void gemm_small(int64_t m0, int64_t m, int64_t n0, int64_t n, int RM, int RN) {
+         int64_t ytiles = (m - m0) / RM;
+         int64_t xtiles = (n - n0) / RN;
+diff --git a/src/ggml-cpu/ops.cpp b/src/ggml-cpu/ops.cpp
+index ceb70e0..6034cc6 100644
+--- a/src/ggml-cpu/ops.cpp
++++ b/src/ggml-cpu/ops.cpp
+@@ -4305,11 +4305,16 @@ static void ggml_compute_forward_rms_norm_f32(
+     GGML_ASSERT(eps >= 0.0f);
+ 
+     // TODO: optimize
++    // split over all rows, dim 1 can be shorter than the number of threads. consecutive rows, as in the element-wise
++    // operations before and after this one: the rows are still in the cache of the thread
++    const int64_t nr  = ne01*ne02*ne03;
++    const int64_t ir0 = nr*ith/nth;
++    const int64_t ir1 = nr*(ith + 1)/nth;
++
+     for (int64_t i03 = 0; i03 < ne03; i03++) {
+         for (int64_t i02 = 0; i02 < ne02; i02++) {
+-            // split over all rows, dim 1 can be shorter than the number of threads
+             const int64_t row0 = (i03*ne02 + i02)*ne01;
+-            for (int64_t i01 = (ith + nth - row0 % nth) % nth; i01 < ne01; i01 += nth) {
++            for (int64_t i01 = MAX(0, ir0 - row0); i01 < MIN(ne01, ir1 - row0); i01++) {
+                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+ 
+                 ggml_float sum = 0.0;

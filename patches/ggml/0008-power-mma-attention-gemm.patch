@@ -1,0 +1,104 @@
+diff --git a/src/ggml-cpu/simd-gemm.h b/src/ggml-cpu/simd-gemm.h
+index 969ffd1..4ec2dd6 100644
+--- a/src/ggml-cpu/simd-gemm.h
++++ b/src/ggml-cpu/simd-gemm.h
+@@ -106,6 +106,70 @@ static inline void simd_gemm_ukernel_tail(
+ #endif
+ }
+ 
++#if defined(__MMA__) && defined(__BIG_ENDIAN__)
++#define SIMD_GEMM_MMA
++// POWER10+ MMA: 4*RA rows x 4*RB columns with RA*RB 4x4 accumulators, xvf32gerpp does 16 FMAs per instruction.
++// The columns of A are gathered 4 at a time with a 4x4 transpose.
++template <int RA, int RB>
++static inline void simd_gemm_ukernel_mma(
++    float       * GGML_RESTRICT C,
++    const float * GGML_RESTRICT A,
++    const float * GGML_RESTRICT B,
++    int K, int N)
++{
++    static_assert(RA * RB <= 8, "8 accumulators");
++    typedef __vector unsigned char vu8;
++    typedef __vector float         vf32;
++    __vector_quad q[RA * RB];
++#pragma GCC unroll 8
++    for (int g = 0; g < RA * RB; g++) { __builtin_mma_xxsetaccz(&q[g]); }
++
++    int kk = 0;
++    for (; kk + 4 <= K; kk += 4) {
++        vu8 x[RA][4];
++#pragma GCC unroll 2
++        for (int a = 0; a < RA; a++) {
++            const float * p = A + (long) a * 4 * K + kk;
++            const vf32 r0 = vec_xl(0L, p), r1 = vec_xl(0L, p + K), r2 = vec_xl(0L, p + 2L * K), r3 = vec_xl(0L, p + 3L * K);
++            const vf32 h02 = vec_mergeh(r0, r2), l02 = vec_mergel(r0, r2), h13 = vec_mergeh(r1, r3), l13 = vec_mergel(r1, r3);
++            x[a][0] = (vu8) vec_mergeh(h02, h13); x[a][1] = (vu8) vec_mergel(h02, h13);
++            x[a][2] = (vu8) vec_mergeh(l02, l13); x[a][3] = (vu8) vec_mergel(l02, l13);
++        }
++#pragma GCC unroll 4
++        for (int k = 0; k < 4; k++) {
++#pragma GCC unroll 4
++            for (int b = 0; b < RB; b++) {
++                vu8 y = (vu8) vec_xl(0L, B + (long) (kk + k) * N + b * 4);
++#pragma GCC unroll 2
++                for (int a = 0; a < RA; a++) { __builtin_mma_xvf32gerpp(&q[a * RB + b], x[a][k], y); }
++            }
++        }
++    }
++    for (; kk < K; kk++) {
++        for (int b = 0; b < RB; b++) {
++            vu8 y = (vu8) vec_xl(0L, B + (long) kk * N + b * 4);
++            for (int a = 0; a < RA; a++) {
++                const float * p = A + (long) a * 4 * K + kk;
++                const vf32 v = { p[0], p[K], p[2L * K], p[3L * K] };
++                vu8 xv = (vu8) v;
++                __builtin_mma_xvf32gerpp(&q[a * RB + b], xv, y);
++            }
++        }
++    }
++
++#pragma GCC unroll 8
++    for (int g = 0; g < RA * RB; g++) {
++        vf32 o[4];
++        __builtin_mma_disassemble_acc(o, &q[g]);
++#pragma GCC unroll 4
++        for (int r = 0; r < 4; r++) {
++            float * c = C + (long) ((g / RB) * 4 + r) * N + (g % RB) * 4;
++            vec_xst(vec_add(vec_xl(0L, c), o[r]), 0L, c);
++        }
++    }
++}
++#endif
++
+ // C[M x N] += A[M x K] * B[K x N]
+ static void simd_gemm(
+     float       * GGML_RESTRICT C,
+@@ -116,6 +180,28 @@ static void simd_gemm(
+     static constexpr int KN = GGML_F32_EPR;
+ 
+     int64_t ii = 0;
++#if defined(SIMD_GEMM_MMA)
++    for (; ii + 4 <= M; ) {
++        const int ra = ii + 8 <= M ? 2 : 1;
++        int64_t jj = 0;
++        for (; jj + 16 <= N; jj += 16) {
++            if (ra == 2) { simd_gemm_ukernel_mma<2, 4>(C + jj, A, B + jj, K, N); }
++            else         { simd_gemm_ukernel_mma<1, 4>(C + jj, A, B + jj, K, N); }
++        }
++        for (; jj + 4 <= N; jj += 4) {
++            if (ra == 2) { simd_gemm_ukernel_mma<2, 1>(C + jj, A, B + jj, K, N); }
++            else         { simd_gemm_ukernel_mma<1, 1>(C + jj, A, B + jj, K, N); }
++        }
++        if (jj < N) {
++            for (int a = 0; a < ra; a++) {
++                simd_gemm_ukernel_tail<4>(C + (int64_t) a * 4 * N + jj, A + (int64_t) a * 4 * K, B + jj, K, N, N - jj);
++            }
++        }
++        A  += (int64_t) ra * 4 * K;
++        C  += (int64_t) ra * 4 * N;
++        ii += ra * 4;
++    }
++#endif
+     for (; ii + GEMM_RM <= M; ii += GEMM_RM) {
+         int64_t jj = 0;
+         for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {

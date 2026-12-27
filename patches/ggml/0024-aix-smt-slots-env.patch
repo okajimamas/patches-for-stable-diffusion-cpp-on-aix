@@ -1,0 +1,70 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 6db2048..6c1fa28 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -2993,6 +2993,33 @@ static bool ggml_thread_apply_priority(int32_t prio) {
+     return true;
+ }
+ 
++// GGML_AIX_SMT_SLOTS=2,3 places the threads of each graph on the 3rd and 4th logical CPU of every SMT8 core.
++// It is for programs that do not set a thread pool of their own.
++static bool ggml_aix_init_cpumask(struct ggml_threadpool_params * tpp) {
++    const char * slots = getenv("GGML_AIX_SMT_SLOTS");
++    if (slots == NULL) {
++        return false;
++    }
++    const int n_cpus = (int) sysconf(_SC_NPROCESSORS_ONLN);
++    int n_set = 0;
++    for (const char * p = slots; *p != '\0'; p++) {
++        if (*p < '0' || *p > '7') {
++            continue;
++        }
++        for (int cpu = *p - '0'; cpu < n_cpus && cpu < GGML_MAX_N_THREADS; cpu += 8) {
++            n_set += !tpp->cpumask[cpu];
++            tpp->cpumask[cpu] = true;
++        }
++    }
++    // a CPU shared by two threads is far slower than no binding at all
++    if (n_set < tpp->n_threads) {
++        memset(tpp->cpumask, 0, sizeof(tpp->cpumask));
++        return false;
++    }
++    tpp->strict_cpu = true;
++    return true;
++}
++
+ #else // unsupported platforms
+ 
+ static bool ggml_thread_apply_affinity(const bool * mask) {
+@@ -3772,12 +3799,18 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+     struct ggml_threadpool * threadpool = cplan->threadpool;
+ 
+     bool disposable_threadpool = false;
++#if defined(_AIX)
++    bool aix_bound = false;
++#endif
+ 
+     if (threadpool == NULL) {
+         //GGML_PRINT_DEBUG("Threadpool is not specified. Will create a disposable threadpool : n_threads %d\n", n_threads);
+         disposable_threadpool = true;
+ 
+         struct ggml_threadpool_params ttp = ggml_threadpool_params_default(n_threads);
++#if defined(_AIX)
++        aix_bound = ggml_aix_init_cpumask(&ttp);
++#endif
+         threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan);
+     } else {
+         // Reset some of the parameters that need resetting
+@@ -3828,6 +3861,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+ 
+     // don't leave affinity set on the main thread
+     clear_numa_thread_affinity();
++#if defined(_AIX)
++    if (aix_bound) {
++        // threads created later, such as the model loader threads, would inherit the binding
++        bindprocessor(BINDTHREAD, thread_self(), PROCESSOR_CLASS_ANY);
++    }
++#endif
+ 
+     enum ggml_status ret = threadpool->ec;
+ 

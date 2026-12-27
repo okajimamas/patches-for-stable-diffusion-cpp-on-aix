@@ -1,0 +1,229 @@
+diff --git a/src/ggml-cpu/llamafile/sgemm.cpp b/src/ggml-cpu/llamafile/sgemm.cpp
+index b390b22..856e6e0 100644
+--- a/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -2360,6 +2360,61 @@ struct mma_instr<ggml_fp16_t> {
+     }
+ };
+ 
++// Tiles of a matmul with packed panels, m is a multiple of 16 and n of 8. The packed panel of A (at most 128 rows,
++// kc steps of k) is used for all the columns of the thread, that of B (at most 64 columns) for all the rows of A.
++// size is the number of packed bytes per row and step of k; kc * size is chosen so that the 16 rows of A and the
++// 8 columns of B of one kernel call fit in L1.
++//   pack_A(ii, rows, kk, k_cur, dst), pack_B(jj, cols, kk, k_cur, dst), kernel(ii, jj, rows, cols, k_cur, kk, A, B)
++template <typename PA, typename PB, typename KERNEL>
++static void ppc_matmul_tiled(int64_t m, int64_t n, int64_t k, int64_t kc, size_t size, int ith, int nth,
++                             PA && pack_A, PB && pack_B, KERNEL && kernel) {
++    int64_t mc = 128;
++    int64_t nc = 64;
++    kc = MIN(k, kc);
++    // enough tiles for an even split
++    while (((m + mc - 1) / mc) * ((n + nc - 1) / nc) < 4 * (int64_t) nth && (mc > 16 || nc > 8)) {
++        if (mc > 16 && (mc >= 2 * nc || nc == 8)) {
++            mc /= 2;
++        } else {
++            nc /= 2;
++        }
++    }
++    const int64_t ytiles = (m + mc - 1) / mc;
++    const int64_t xtiles = (n + nc - 1) / nc;
++    const int64_t tiles  = xtiles * ytiles;
++    const int64_t start  = tiles * ith / nth;
++    const int64_t end    = tiles * (ith + 1) / nth;
++    if (start >= end) {
++        return;
++    }
++    // too large for the default thread stack of AIX
++    const size_t size_A = mc * kc * size;
++    const size_t size_B = nc * kc * size;
++    uint8_t * buf = (uint8_t *) ggml_aligned_malloc(size_A + size_B);
++    GGML_ASSERT(buf);
++    vec_t * A_pack = (vec_t *) buf;
++    vec_t * B_pack = (vec_t *) (buf + size_A);
++    for (int64_t job = start; job < end; ) {
++        const int64_t y    = job / xtiles;
++        const int64_t x0   = job % xtiles;
++        const int64_t x1   = MIN(xtiles, x0 + end - job);
++        const int64_t ii   = y * mc;
++        const int64_t rows = MIN(mc, m - ii);
++        for (int64_t kk = 0; kk < k; kk += kc) {
++            const int64_t k_cur = MIN(kc, k - kk);
++            pack_A(ii, rows, kk, k_cur, A_pack);
++            for (int64_t x = x0; x < x1; ++x) {
++                const int64_t jj   = x * nc;
++                const int64_t cols = MIN(nc, n - jj);
++                pack_B(jj, cols, kk, k_cur, B_pack);
++                kernel(ii, jj, rows, cols, k_cur, kk, A_pack, B_pack);
++            }
++        }
++        job += x1 - x0;
++    }
++    ggml_aligned_free(buf, size_A + size_B);
++}
++
+ template <typename TA, typename TB, typename TC>
+ class tinyBLAS_HP16_PPC {
+   public:
+@@ -2372,23 +2427,16 @@ class tinyBLAS_HP16_PPC {
+     }
+ 
+     void matmul(int64_t m, int64_t n) {
+-        int64_t mc = 256;
+-        int64_t nc = 256;
+-        int64_t kc = 256;
+-    #if defined(_AIX) || defined(__BIG_ENDIAN__)
+-        mc = 128;
+-        nc = 128;
+-        kc = 128;
+-    #endif
+-        if (k < kc) {
+-            kc = k;
+-        }
+-        bool can_use_tiled = (m % mc == 0) && (n % nc == 0) && (k % kc == 0);
+-        if (can_use_tiled) {
+-            matmul_tiled(m, n, mc, nc, kc);
+-        } else {
++        // KERNEL computes 16 x 8, the edges are left to mnpack
++        const int64_t m_aligned = m & ~(int64_t) 15;
++        const int64_t n_aligned = n & ~(int64_t) 7;
++        if (m_aligned == 0 || n_aligned == 0) {
+             mnpack(0, m, 0, n);
++            return;
+         }
++        matmul_tiled(m_aligned, n_aligned);
++        mnpack(m_aligned, m, 0, n_aligned);
++        mnpack(0, m, n_aligned, n);
+     }
+ 
+   private:
+@@ -2785,16 +2833,15 @@ class tinyBLAS_HP16_PPC {
+     }
+     void KERNEL(int64_t ii, int64_t jj, int64_t mc, int64_t nc, int64_t kc, vec_t * vec_A, vec_t * vec_B, int64_t kk) {
+         for (int64_t i = 0; i < mc; i += 16) {
+-            int A_base_addr = (mc / 8) * (i / 8) * 8;
++            int A_base_addr = kc * (i / 8);
+             for (int64_t j = 0; j < nc; j += 8) {
+-                 int B_base_addr = (nc / 8) * (j / 8) * 8;
++                 int B_base_addr = kc * (j / 8);
+                  acc_t acc[8];
+-                 vec_t A0_block[8]; vec_t A1_block[8];
+                  for (int x = 0; x < 8; x++)
+                      __builtin_mma_xxsetaccz(&acc[x]);
+                  for (int64_t l = 0; l < kc; l += 8) {
+                      int A0_block_idx = A_base_addr + (l / 8) * 8;
+-                     int A1_block_idx = A0_block_idx + (mc / 8) * 8;
++                     int A1_block_idx = A0_block_idx + kc;
+                      int B_block_idx = B_base_addr + (l / 8) * 8;
+                      vec_t* A0_block = &vec_A[A0_block_idx];
+                      vec_t* A1_block = &vec_A[A1_block_idx];
+@@ -2911,27 +2958,17 @@ class tinyBLAS_HP16_PPC {
+        }
+     }
+ 
+-    void matmul_tiled(int64_t m, int64_t n, int64_t mc, int64_t nc, int64_t kc) {
+-        int64_t ytiles = m / mc;
+-        int64_t xtiles = n / nc;
+-        int64_t tiles = xtiles * ytiles;
+-        int64_t duty = (tiles + nth - 1) / nth;
+-        int64_t start = duty * ith;
+-        int64_t end = start + duty;
+-        if (end > tiles) {
+-            end = tiles;
+-        }
+-        for (int64_t job = start; job < end; ++job) {
+-            int64_t ii = (job / xtiles) * mc;
+-            int64_t jj = (job % xtiles) * nc;
+-            for (int64_t kk = 0; kk < k; kk += kc) {
+-                 vec_t A_pack[kc * mc / 8];
+-                 vec_t B_pack[kc * nc / 8];
+-                 packNormal(A + (ii * lda) + kk, lda, kc, mc, (uint8_t *)A_pack);
+-                 packNormal(B + (jj * ldb) + kk, ldb, kc, nc, (uint8_t *)B_pack);
+-                 KERNEL(ii, jj, mc, nc, kc, A_pack, B_pack, kk);
+-            }
+-        }
++    void matmul_tiled(int64_t m, int64_t n) {
++        ppc_matmul_tiled(m, n, k, 512, sizeof(TA), ith, nth,
++            [&](int64_t ii, int64_t rows, int64_t kk, int64_t k_cur, vec_t * dst) {
++                packNormal(A + ii * lda + kk, lda, rows, k_cur, (uint8_t *)dst);
++            },
++            [&](int64_t jj, int64_t cols, int64_t kk, int64_t k_cur, vec_t * dst) {
++                packNormal(B + jj * ldb + kk, ldb, cols, k_cur, (uint8_t *)dst);
++            },
++            [&](int64_t ii, int64_t jj, int64_t rows, int64_t cols, int64_t k_cur, int64_t kk, vec_t * A_pack, vec_t * B_pack) {
++                KERNEL(ii, jj, rows, cols, k_cur, A_pack, B_pack, kk);
++            });
+     }
+ 
+     template <int RM, int RN>
+@@ -3724,59 +3761,21 @@ class tinyBLAS_Q0_PPC {
+         }
+     }
+ 
+-    // m is a multiple of 16, n of 8. The packed panels of A (mc rows) are used for all the columns of the thread,
+-    // those of B (nc columns) for mc rows. 16 rows of A and 8 columns of B with kc blocks take 24 KB of L1
+     void matmul_tiled(int64_t m, int64_t n) {
+-        constexpr bool is_Ablock_q4 = std::is_same_v<TA, block_q4_0>;
+-        const int64_t kc = MIN(k, 16);
+-        int64_t mc = 128;
+-        int64_t nc = 64;
+-        // enough tiles for an even split
+-        while (((m + mc - 1) / mc) * ((n + nc - 1) / nc) < 4 * (int64_t) nth && (mc > 16 || nc > 8)) {
+-            if (mc > 16 && (mc >= 2 * nc || nc == 8)) {
+-                mc /= 2;
+-            } else {
+-                nc /= 2;
+-            }
+-        }
+-        const int64_t ytiles = (m + mc - 1) / mc;
+-        const int64_t xtiles = (n + nc - 1) / nc;
+-        const int64_t tiles  = xtiles * ytiles;
+-        const int64_t start  = tiles * ith / nth;
+-        const int64_t end    = tiles * (ith + 1) / nth;
+-        if (start >= end) {
+-            return;
+-        }
+-        // too large for the default thread stack of AIX
+-        const size_t size_A = mc * kc * 4 * sizeof(vec_t);
+-        const size_t size_B = nc * kc * 4 * sizeof(vec_t);
+-        uint8_t * buf = (uint8_t *) ggml_aligned_malloc(size_A + size_B);
+-        GGML_ASSERT(buf);
+-        vec_t * A_pack = (vec_t *) buf;
+-        vec_t * B_pack = (vec_t *) (buf + size_A);
+-        for (int64_t job = start; job < end; ) {
+-            const int64_t y    = job / xtiles;
+-            const int64_t x0   = job % xtiles;
+-            const int64_t x1   = MIN(xtiles, x0 + end - job);
+-            const int64_t ii   = y * mc;
+-            const int64_t rows = MIN(mc, m - ii);
+-            for (int64_t kk = 0; kk < k; kk += kc) {
+-                const int64_t k_cur = MIN(kc, k - kk);
+-                if constexpr(is_Ablock_q4) {
+-                    packNormal_q4_fp16(A + ii * lda + kk, lda, rows, k_cur, (uint8_t *)A_pack);
++        ppc_matmul_tiled(m, n, k, 16, 4 * sizeof(vec_t), ith, nth,
++            [&](int64_t ii, int64_t rows, int64_t kk, int64_t k_cur, vec_t * dst) {
++                if constexpr(std::is_same_v<TA, block_q4_0>) {
++                    packNormal_q4_fp16(A + ii * lda + kk, lda, rows, k_cur, (uint8_t *)dst);
+                 } else {
+-                    packNormal_q8_fp16(A + ii * lda + kk, lda, rows, k_cur, (uint8_t *)A_pack);
++                    packNormal_q8_fp16(A + ii * lda + kk, lda, rows, k_cur, (uint8_t *)dst);
+                 }
+-                for (int64_t x = x0; x < x1; ++x) {
+-                    const int64_t jj   = x * nc;
+-                    const int64_t cols = MIN(nc, n - jj);
+-                    packNormal_q8_fp16(B + jj * ldb + kk, ldb, cols, k_cur, (uint8_t *)B_pack);
+-                    KERNEL_Q0(ii, jj, rows, cols, k_cur, kk, A_pack, B_pack);
+-                }
+-            }
+-            job += x1 - x0;
+-        }
+-        ggml_aligned_free(buf, size_A + size_B);
++            },
++            [&](int64_t jj, int64_t cols, int64_t kk, int64_t k_cur, vec_t * dst) {
++                packNormal_q8_fp16(B + jj * ldb + kk, ldb, cols, k_cur, (uint8_t *)dst);
++            },
++            [&](int64_t ii, int64_t jj, int64_t rows, int64_t cols, int64_t k_cur, int64_t kk, vec_t * A_pack, vec_t * B_pack) {
++                KERNEL_Q0(ii, jj, rows, cols, k_cur, kk, A_pack, B_pack);
++            });
+     }
+ 
+     void gemm_small(int64_t m0, int64_t m, int64_t n0, int64_t n, int RM, int RN) {
